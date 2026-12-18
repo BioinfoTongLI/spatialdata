@@ -78,6 +78,7 @@ dev = [
 test = [
   "coverage>=7.10",
   "icechunk>=2",    # tests of writing to Icechunk repositories
+  "ngio>=1.1",      # tests of the interoperability of HCS plates with Fractal
   "pytest",
   "pytest-cov",     # For VS Code’s coverage functionality
   "pytest-mock",
