@@ -250,6 +250,24 @@ class ShapesFormatV03(FormatV05):
         return {}
 
 
+class ShapesFormatV04(FormatV05):
+    """Formatter for shapes, encoded natively in Zarr (no Parquet file).
+
+    The geometries are stored as a variable-length bytes array of WKB-encoded geometries and all the other columns,
+    together with the index, are stored following the AnnData ``dataframe`` encoding specification. Since only Zarr
+    arrays and groups are used, this format can be written to any Zarr v3 store, including object stores and
+    transactional stores such as Icechunk, which cannot hold Parquet files.
+    """
+
+    @property
+    def spatialdata_format_version(self) -> str:
+        return "0.4"
+
+    # no need for attrs_from_dict as we are not saving metadata except for the coordinate transformations
+    def attrs_to_dict(self, data: dict[str, Any]) -> dict[str, str | dict[str, Any]]:
+        return {}
+
+
 class PointsFormatV01(FormatV04, PointsAttrsMixinV01):
     """Formatter for points."""
 
@@ -264,6 +282,19 @@ class PointsFormatV02(FormatV05, PointsAttrsMixinV01):
     @property
     def spatialdata_format_version(self) -> str:
         return "0.2"
+
+
+class PointsFormatV03(FormatV05, PointsAttrsMixinV01):
+    """Formatter for points, encoded natively in Zarr (no Parquet file).
+
+    The columns and the index of the dataframe are stored following the AnnData ``dataframe`` encoding specification,
+    chunked along the rows. Since only Zarr arrays and groups are used, this format can be written to any Zarr v3
+    store, including object stores and transactional stores such as Icechunk, which cannot hold Parquet files.
+    """
+
+    @property
+    def spatialdata_format_version(self) -> str:
+        return "0.3"
 
 
 class TablesFormatV01(FormatV04):
@@ -289,8 +320,8 @@ CurrentTablesFormat = TablesFormatV02
 CurrentSpatialDataContainerFormat = SpatialDataContainerFormatV02
 
 RasterFormatType = RasterFormatV01 | RasterFormatV02 | RasterFormatV03
-ShapesFormatType = ShapesFormatV01 | ShapesFormatV02 | ShapesFormatV03
-PointsFormatType = PointsFormatV01 | PointsFormatV02
+ShapesFormatType = ShapesFormatV01 | ShapesFormatV02 | ShapesFormatV03 | ShapesFormatV04
+PointsFormatType = PointsFormatV01 | PointsFormatV02 | PointsFormatV03
 TablesFormatType = TablesFormatV01 | TablesFormatV02
 SpatialDataContainerFormatType = SpatialDataContainerFormatV01 | SpatialDataContainerFormatV02
 SpatialDataFormatType = (
@@ -317,10 +348,12 @@ ShapesFormats: dict[str, ShapesFormatType] = {
     "0.1": ShapesFormatV01(),
     "0.2": ShapesFormatV02(),
     "0.3": ShapesFormatV03(),
+    "0.4": ShapesFormatV04(),
 }
 PointsFormats: dict[str, PointsFormatType] = {
     "0.1": PointsFormatV01(),
     "0.2": PointsFormatV02(),
+    "0.3": PointsFormatV03(),
 }
 TablesFormats: dict[str, TablesFormatType] = {
     "0.1": TablesFormatV01(),
@@ -342,10 +375,28 @@ ContainerFormatValidElements = {
     SpatialDataContainerFormatV02().__str__(): [
         RasterFormatV03().__str__(),
         ShapesFormatV03().__str__(),
+        ShapesFormatV04().__str__(),
         PointsFormatV02().__str__(),
+        PointsFormatV03().__str__(),
         TablesFormatV02().__str__(),
     ],
 }
+
+# Element formats that only use Zarr arrays and groups (no Parquet files written next to the Zarr metadata). These are
+# the only formats that can be written to stores that are not a local directory, e.g. Icechunk repositories.
+ZarrNativeShapesFormat = ShapesFormatV04
+ZarrNativePointsFormat = PointsFormatV03
+
+
+def is_zarr_native_format(element_format: SpatialDataFormatType) -> bool:
+    """Whether an element format stores its data only as Zarr arrays and groups.
+
+    Raster, tables and the legacy shapes format ``0.1`` are always stored as Zarr arrays. Points and shapes formats
+    based on (Geo)Parquet are not, and cannot be written to non-filesystem stores such as Icechunk.
+    """
+    return not isinstance(element_format, PointsFormatV01 | PointsFormatV02 | ShapesFormatV02 | ShapesFormatV03)
+
+
 ContainerV01DefaultTypes: dict[str, SpatialDataFormatType] = {
     "raster": RasterFormatV02(),
     "shapes": ShapesFormatV02(),
@@ -448,3 +499,33 @@ def get_ome_zarr_format(raster_format: RasterFormatType) -> Format:
     if isinstance(raster_format, RasterFormatV03):
         return FormatV05()
     raise ValueError(f"Unsupported raster format {raster_format}")
+
+
+def resolve_formats_for_store(
+    parsed: dict[str, SpatialDataFormatType],
+    requested: SpatialDataFormatType | list[SpatialDataFormatType] | None,
+) -> dict[str, SpatialDataFormatType]:
+    """Adapt the parsed element formats for writing to a store that is not a local directory.
+
+    Parquet-based points and shapes formats cannot be written to such stores (e.g. Icechunk, object stores accessed via
+    zarr): when the user did not explicitly request them, they are replaced by the Zarr-native formats; otherwise an
+    error is raised.
+    """
+    requested_list = [] if requested is None else (requested if isinstance(requested, list) else [requested])
+    resolved = dict(parsed)
+    for element_type, native in (("points", ZarrNativePointsFormat()), ("shapes", ZarrNativeShapesFormat())):
+        fmt = resolved[element_type]
+        if is_zarr_native_format(fmt):
+            continue
+        if any(f is fmt for f in requested_list):
+            raise ValueError(
+                f"The format {fmt} stores {element_type} as (Geo)Parquet files, which can only be written to a local "
+                f"directory, not to the requested zarr store. Use {native} instead."
+            )
+        if native.__str__() not in ContainerFormatValidElements[resolved["SpatialData"].__str__()]:
+            raise ValueError(
+                f"The container format {resolved['SpatialData']} does not support Zarr-native {element_type}; use "
+                f"{SpatialDataContainerFormatV02()} (or newer) to write to stores that are not a local directory."
+            )
+        resolved[element_type] = native
+    return resolved

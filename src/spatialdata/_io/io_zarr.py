@@ -7,6 +7,7 @@ from json import JSONDecodeError
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import zarr.abc.store
 import zarr.storage
 from anndata import AnnData
 from dask.dataframe import DataFrame as DaskDataFrame
@@ -33,7 +34,7 @@ from spatialdata._types import JSONValue, Raster_T
 
 def _read_zarr_group_spatialdata_element(
     root_group: zarr.Group,
-    root_store_path: Path,
+    root_store_path: Path | None,
     sdata_version: Literal["0.1", "0.2"],
     selector: set[str],
     read_func: Callable[..., Any],
@@ -63,7 +64,11 @@ def _read_zarr_group_spatialdata_element(
                     raise TypeError(
                         f"Expected a zarr group holding the element {subgroup_name!r}, got {type(elem_group).__name__}."
                     )
-                elem_group_path = os.path.join(root_store_path, elem_group.path)
+                # elements in local stores are read from their path (as historically done); elements in any other
+                # store (remote object stores, Icechunk, in-memory stores...) are read directly from their zarr group
+                elem_location: str | zarr.Group = (
+                    os.path.join(root_store_path, elem_group.path) if root_store_path is not None else elem_group
+                )
                 with handle_read_errors(
                     on_bad_files,
                     location=f"{group.path}/{subgroup_name}",
@@ -79,12 +84,12 @@ def _read_zarr_group_spatialdata_element(
                     if element_type in ["image", "labels"]:
                         reader_format = get_raster_format_for_read(elem_group, sdata_version)
                         element = read_func(
-                            elem_group_path,
+                            elem_location,
                             element_type,
                             reader_format,
                         )
                     elif element_type in ["shapes", "points", "tables"]:
-                        element = read_func(elem_group_path)
+                        element = read_func(elem_location)
                     else:
                         raise ValueError(f"Unknown element type {element_type}")
                     element_container[subgroup_name] = element
@@ -132,7 +137,7 @@ def get_raster_format_for_read(
 
 
 def read_zarr(
-    store: str | Path | UPath | zarr.Group,
+    store: str | Path | UPath | zarr.Group | zarr.abc.store.Store,
     selection: None | tuple[str] = None,
     on_bad_files: Literal[BadFileHandleMethod.ERROR, BadFileHandleMethod.WARN] = BadFileHandleMethod.ERROR,
 ) -> SpatialData:
@@ -147,7 +152,11 @@ def read_zarr(
     Parameters
     ----------
     store
-        Path, URL, or zarr.Group to the zarr store (on-disk or remote).
+        Path, URL, zarr store or zarr.Group to the zarr store (on-disk or remote). Any zarr v3 store is supported,
+        including the store of an Icechunk session (``session.store``), which enables versioned, transactional access
+        to SpatialData objects in the cloud. Only stores corresponding to a local directory set the ``path`` attribute
+        of the returned object (which is needed by the incremental IO methods such as
+        :meth:`spatialdata.SpatialData.write_element`).
 
     selection
         List of elements to read from the zarr store (images, labels, points, shapes, tables). If None, all elements are
@@ -171,10 +180,15 @@ def read_zarr(
     --------
     spatialdata.SpatialData.read : Convenience wrapper that reads from a path and can reconsolidate the metadata.
     """
-    from spatialdata._io._utils import _resolve_zarr_store
+    from spatialdata._io._utils import _get_local_store_root, _resolve_zarr_store
 
-    resolved_store = _resolve_zarr_store(store)
-    root_group = zarr.open_group(resolved_store, mode="r")
+    if isinstance(store, zarr.Group) and not isinstance(store.store, LocalStore | zarr.storage.FsspecStore):
+        # e.g. a group of an Icechunk session or of an in-memory store: read from the group directly
+        root_group = store
+        resolved_store = store.store
+    else:
+        resolved_store = _resolve_zarr_store(store)
+        root_group = zarr.open_group(resolved_store, mode="r")
     # the following is the SpatialDataContainerFormat version
     if "spatialdata_attrs" not in root_group.metadata.attributes:
         # backward compatibility for pre-versioned SpatialData zarr stores
@@ -188,10 +202,7 @@ def read_zarr(
             UserWarning,
             stacklevel=2,
         )
-    root_store = root_group.store
-    if not isinstance(root_store, LocalStore):
-        raise TypeError(f"Reading a SpatialData object requires a local zarr store, got {type(root_store).__name__}.")
-    root_store_path = root_store.root
+    root_store_path = _get_local_store_root(root_group.store)
 
     images: dict[str, Raster_T] = {}
     labels: dict[str, Raster_T] = {}
@@ -256,11 +267,8 @@ def read_zarr(
         tables=tables,
         attrs=attrs,
     )
-    if not isinstance(resolved_store, LocalStore):
-        raise TypeError(
-            f"Reading a SpatialData object requires a local zarr store, got {type(resolved_store).__name__}."
-        )
-    sdata.path = resolved_store.root
+    if isinstance(resolved_store, LocalStore):
+        sdata.path = Path(resolved_store.root)
     return sdata
 
 

@@ -20,7 +20,6 @@ from ome_zarr.writer import write_multiscale_labels as write_multiscale_labels_n
 from xarray import DataArray, DataTree
 
 from spatialdata._io._utils import (
-    _get_transformations_from_ngff_dict,
     overwrite_channel_names,
     overwrite_coordinate_transformations_raster,
 )
@@ -166,10 +165,40 @@ def _prepare_storage_options(
 
 
 def _read_multiscale(
-    store: str | Path, raster_type: Literal["image", "labels"], reader_format: Format
+    store: str | Path | zarr.Group,
+    raster_type: Literal["image", "labels"],
+    reader_format: Format,
+    generic_ome: bool = False,
 ) -> DataArray | DataTree:
-    assert isinstance(store, str | Path)
+    """Read a raster element.
+
+    Parameters
+    ----------
+    store
+        Path to the zarr group of the element, or the zarr group itself. Elements in local stores are read with
+        ome-zarr-py; elements in any other zarr store (remote object stores, Icechunk, in-memory, ...) are read directly
+        from the zarr group, following the same OME-NGFF metadata.
+    raster_type
+        Whether the element is an image or a labels element.
+    reader_format
+        The format used to read the element.
+    generic_ome
+        Whether the element may be a generic OME-NGFF image (e.g. written by Fractal or ngio) instead of a SpatialData
+        raster element; if so, missing SpatialData coordinate transformations are derived from the scale levels.
+
+    Returns
+    -------
+    The raster element, as a DataArray (single scale) or a DataTree (multiscale).
+    """
     assert raster_type in ["image", "labels"]
+    if isinstance(store, zarr.Group):
+        from spatialdata._io._utils import _get_local_store_root
+
+        local_root = _get_local_store_root(store.store)
+        if local_root is None:
+            return _read_multiscale_from_group(store, raster_type, generic_ome=generic_ome)
+        store = local_root / store.path
+    assert isinstance(store, str | Path)
 
     nodes: list[Node] = []
     image_loc = ZarrLocation(store, fmt=reader_format)
@@ -210,29 +239,82 @@ def _read_multiscale(
     # TODO: check if below is still valid
     legacy_channels_metadata = loaded_node.zarr.root_attrs.get("channels_metadata", None)  # legacy v0.1
     assert len(multiscales) == 1
-    # checking for multiscales[0]["coordinateTransformations"] would make fail
-    # something that doesn't have coordinateTransformations in top level
-    # which is true for the current version of the spec
-    # and for instance in the xenium example
-    encoded_ngff_transformations = multiscales[0]["coordinateTransformations"]
-    transformations = _get_transformations_from_ngff_dict(encoded_ngff_transformations)
+    axes = [i["name"] for i in node.metadata["axes"]]
+    arrays = [loaded_node.array(resolution=d) for d in datasets]
+    return _build_raster_element(
+        arrays=arrays,
+        axes=axes,
+        multiscales=multiscales[0],
+        raster_type=raster_type,
+        omero_metadata=omero_metadata,
+        legacy_channels_metadata=legacy_channels_metadata,
+        generic_ome=generic_ome,
+    )
+
+
+def _get_ome_attrs(group: zarr.Group) -> dict[str, Any]:
+    """Return the OME-NGFF attributes of a group (nested under "ome" for OME-NGFF >= 0.5)."""
+    attrs = group.attrs.asdict()
+    ome = attrs.get("ome")
+    if isinstance(ome, dict):
+        return ome
+    return attrs
+
+
+def _read_multiscale_from_group(
+    group: zarr.Group, raster_type: Literal["image", "labels"], generic_ome: bool = False
+) -> DataArray | DataTree:
+    """Read a raster element directly from its zarr group, without ome-zarr-py (works with any zarr store)."""
+    ome_attrs = _get_ome_attrs(group)
+    multiscales = ome_attrs.get("multiscales")
+    if not isinstance(multiscales, list) or len(multiscales) != 1:
+        raise OSError(f"The zarr group {group.path!r} does not hold a single OME-NGFF multiscales image.")
+    axes = [a["name"] if isinstance(a, dict) else str(a) for a in multiscales[0]["axes"]]
+    arrays = []
+    for dataset in multiscales[0]["datasets"]:
+        array = group[dataset["path"]]
+        if not isinstance(array, zarr.Array):
+            raise TypeError(f"Expected a zarr array at {array.path!r}, got {type(array).__name__}.")
+        arrays.append(da.from_zarr(array))
+    return _build_raster_element(
+        arrays=arrays,
+        axes=axes,
+        multiscales=multiscales[0],
+        raster_type=raster_type,
+        omero_metadata=ome_attrs.get("omero"),
+        legacy_channels_metadata=ome_attrs.get("channels_metadata"),
+        generic_ome=generic_ome,
+    )
+
+
+def _build_raster_element(
+    arrays: list[da.Array],
+    axes: list[str],
+    multiscales: dict[str, Any],
+    raster_type: Literal["image", "labels"],
+    omero_metadata: dict[str, Any] | None,
+    legacy_channels_metadata: dict[str, Any] | None,
+    generic_ome: bool = False,
+) -> DataArray | DataTree:
+    from spatialdata._io._utils import _get_raster_transformations_from_multiscales
+
+    # SpatialData stores the coordinate transformations at the top level of the multiscales metadata; for generic
+    # OME-NGFF images the transformation of the first scale level is used (see the docstring of the function below).
+    transformations = _get_raster_transformations_from_multiscales(multiscales, generic_ome=generic_ome)
     # if image, read channels metadata
     channels: list[Any] | None = None
     if raster_type == "image":
         if legacy_channels_metadata is not None:
             channels = [d["label"] for d in legacy_channels_metadata["channels"]]
-        if omero_metadata is not None:
-            channels = [d["label"] for d in omero_metadata["channels"]]
-    axes = [i["name"] for i in node.metadata["axes"]]
-    if len(datasets) > 1:
-        arrays = [loaded_node.array(resolution=d) for d in datasets]
+        if omero_metadata is not None and "channels" in omero_metadata:
+            channels = [d.get("label", str(i)) for i, d in enumerate(omero_metadata["channels"])]
+    if len(arrays) > 1:
         msi = dask_arrays_to_datatree(arrays, dims=axes, channels=channels)
         _set_transformations(msi, transformations)
         return compute_coordinates(msi)
 
-    data = loaded_node.array(resolution=datasets[0])
     si = DataArray(
-        data,
+        arrays[0],
         name="image",
         dims=axes,
         coords={"c": channels} if channels is not None else {},

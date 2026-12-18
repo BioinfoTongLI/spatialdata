@@ -24,6 +24,7 @@ from spatialdata._io.format import (
     ShapesFormatV01,
     ShapesFormatV02,
     ShapesFormatV03,
+    ShapesFormatV04,
     _parse_version,
 )
 from spatialdata.models import ShapesModel, get_axes_names
@@ -34,10 +35,11 @@ from spatialdata.transformations._utils import (
 
 
 def _read_shapes(
-    store: str | Path,
+    store: str | Path | zarr.Group,
 ) -> GeoDataFrame:
-    """Read shapes from a zarr store."""
-    f = zarr.open(Path(store), mode="r")  # Path avoids zarr v3 URL-parsing special chars (e.g. #) in names
+    """Read shapes from a zarr store (a path to the element group, or the element group itself)."""
+    # Path avoids zarr v3 URL-parsing special chars (e.g. #) in names
+    f = store if isinstance(store, zarr.Group) else zarr.open(Path(store), mode="r")
     if not isinstance(f, zarr.Group):
         raise TypeError(f"Expected a zarr group holding a shapes element, got {type(f).__name__}.")
     version = _parse_version(f, expect_attrs_key=True)
@@ -67,6 +69,8 @@ def _read_shapes(
         store_root = element_store.root
         path = Path(store_root) / f.path / "shapes.parquet"
         geo_df = read_parquet(path)
+    elif isinstance(shape_format, ShapesFormatV04):
+        geo_df = _read_shapes_v04(f)
     else:
         raise ValueError(
             f"Unsupported shapes format {shape_format} from version {version}. Please update the spatialdata library."
@@ -123,6 +127,8 @@ def write_shapes(
         attrs = _write_shapes_v01(shapes, group, element_format)
     elif isinstance(element_format, ShapesFormatV02 | ShapesFormatV03):
         attrs = _write_shapes_v02_v03(shapes, group, element_format, geometry_encoding=geometry_encoding)
+    elif isinstance(element_format, ShapesFormatV04):
+        attrs = _write_shapes_v04(shapes, group, element_format)
     else:
         raise ValueError(f"Unsupported format version {element_format.version}. Please update the spatialdata library.")
 
@@ -212,3 +218,72 @@ def _write_shapes_v02_v03(
     attrs = element_format.attrs_to_dict({str(k): v for k, v in shapes.attrs.items()})
     attrs["version"] = element_format.spatialdata_format_version
     return attrs
+
+
+GEOMETRY_ARRAY = "geometry"
+ATTRIBUTES_GROUP = "attributes"
+
+
+def _write_shapes_v04(shapes: GeoDataFrame, group: zarr.Group, element_format: ShapesFormatV04) -> Any:
+    """Write shapes using the Zarr-native format ShapesFormatV04.
+
+    The geometries are stored as WKB in a variable-length bytes array; the index and the other columns are stored as a
+    dataframe following the AnnData encoding specification.
+
+    Parameters
+    ----------
+    shapes
+        The shapes dataframe
+    group
+        The zarr group in the 'shapes' zarr group to write the shapes element to.
+    element_format
+        The format of the shapes element used to store it.
+
+    Returns
+    -------
+    The attributes (metadata) to write for the shapes element.
+    """
+    from shapely import to_wkb
+    from zarr.dtype import VariableLengthBytes
+
+    from spatialdata._io._dataframe_zarr import write_dataframe
+
+    geometry_column = str(shapes.geometry.name)
+    wkb = to_wkb(np.array(shapes.geometry), hex=False, output_dimension=3)
+    geometry_array = group.create_array(
+        name=GEOMETRY_ARRAY, shape=(len(shapes),), chunks=(max(len(shapes), 1),), dtype=VariableLengthBytes()
+    )
+    if len(shapes):
+        geometry_array[:] = np.asarray(wkb, dtype=object)
+    geometry_array.attrs["encoding"] = "WKB"
+    geometry_array.attrs["column_name"] = geometry_column
+    geometry_array.attrs["column_position"] = int([str(c) for c in shapes.columns].index(geometry_column))
+    import pandas as pd
+
+    write_dataframe(group, ATTRIBUTES_GROUP, pd.DataFrame(shapes.drop(columns=[geometry_column])))
+
+    attrs = element_format.attrs_to_dict({str(k): v for k, v in shapes.attrs.items()})
+    attrs["version"] = element_format.spatialdata_format_version
+    return attrs
+
+
+def _read_shapes_v04(f: zarr.Group) -> GeoDataFrame:
+    """Read shapes stored with the Zarr-native format ShapesFormatV04."""
+    from shapely import from_wkb
+
+    from spatialdata._io._dataframe_zarr import read_dataframe
+
+    geometry_array = f[GEOMETRY_ARRAY]
+    attributes_group = f[ATTRIBUTES_GROUP]
+    if not isinstance(geometry_array, zarr.Array) or not isinstance(attributes_group, zarr.Group):
+        raise TypeError("Corrupted shapes element: expected a 'geometry' array and an 'attributes' group.")
+    if geometry_array.attrs.get("encoding") != "WKB":
+        raise ValueError(f"Unsupported geometry encoding {geometry_array.attrs.get('encoding')!r}.")
+    geometry_column = str(geometry_array.attrs.get("column_name", "geometry"))
+    attributes = read_dataframe(attributes_group)
+    wkb = np.asarray(geometry_array[:], dtype=object) if geometry_array.shape[0] else np.empty(0, dtype=object)
+    geometry = from_wkb(wkb)
+    stored_position = geometry_array.attrs.get("column_position", len(attributes.columns))
+    position = int(stored_position) if isinstance(stored_position, int | float) else len(attributes.columns)
+    attributes.insert(min(position, len(attributes.columns)), geometry_column, geometry)
+    return GeoDataFrame(attributes, geometry=geometry_column, crs=None)

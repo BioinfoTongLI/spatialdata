@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pandas as pd
 import zarr
+import zarr.abc.store
+import zarr.storage
 from anndata import AnnData
 from annsel.core.typing import Predicates
 from dask.dataframe import DataFrame as DaskDataFrame
@@ -1153,7 +1155,7 @@ class SpatialData:
     @_deprecation_alias(format="sdata_formats", version="0.7.0")
     def write(
         self,
-        file_path: str | Path,
+        file_path: str | Path | zarr.abc.store.Store | zarr.Group,
         overwrite: bool = False,
         consolidate_metadata: bool = True,
         update_sdata_path: bool = True,
@@ -1168,7 +1170,17 @@ class SpatialData:
         Parameters
         ----------
         file_path
-            The path to the Zarr store to write to.
+            The path to the Zarr store to write to. Alternatively, any zarr v3 store or zarr group, for instance the
+            store of a writable Icechunk session (``session.store``; remember to call ``session.commit()`` afterwards)
+            or a remote :class:`zarr.storage.FsspecStore`. When writing to a store that is not a local directory:
+
+                - points and shapes are written with the Zarr-native formats
+                  :class:`~spatialdata._io.format.PointsFormatV03` and :class:`~spatialdata._io.format.ShapesFormatV04`
+                  (unless other formats are requested via ``sdata_formats``, which raises an error since
+                  (Geo)Parquet files cannot be placed in such stores);
+                - consolidated metadata is only written if the store supports it (Icechunk does not need it);
+                - the ``path`` attribute of the object is not updated, so the incremental IO methods (e.g.
+                  :meth:`write_element`) are not available for the written store.
         overwrite
             If `True`, overwrite the Zarr store if it already exists. If `False`, `write()` will fail if the Zarr store
             already exists.
@@ -1222,6 +1234,21 @@ class SpatialData:
 
         parsed = _parse_formats(sdata_formats)
         _validate_compressor_args(raster_compressor)
+
+        if isinstance(file_path, zarr.storage.LocalStore):
+            file_path = Path(file_path.root)
+        if isinstance(file_path, zarr.abc.store.Store | zarr.Group):
+            self._write_to_store(
+                target=file_path,
+                overwrite=overwrite,
+                consolidate_metadata=consolidate_metadata,
+                sdata_formats=sdata_formats,
+                parsed_formats=parsed,
+                shapes_geometry_encoding=shapes_geometry_encoding,
+                raster_compressor=raster_compressor,
+                convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+            )
+            return
 
         if isinstance(file_path, str):
             file_path = Path(file_path)
@@ -1286,6 +1313,33 @@ class SpatialData:
         root_group, element_type_group, element_group = _get_groups_for_element(
             zarr_path=zarr_container_path, element_type=element_type, element_name=element_name, use_consolidated=False
         )
+        self._write_element_to_groups(
+            element=element,
+            element_type=element_type,
+            element_name=element_name,
+            root_group=root_group,
+            element_type_group=element_type_group,
+            element_group=element_group,
+            parsed_formats=parsed_formats,
+            shapes_geometry_encoding=shapes_geometry_encoding,
+            raster_compressor=raster_compressor,
+            convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+        )
+
+    @staticmethod
+    def _write_element_to_groups(
+        element: SpatialElement | AnnData,
+        element_type: str,
+        element_name: str,
+        root_group: zarr.Group,
+        element_type_group: zarr.Group,
+        element_group: zarr.Group,
+        parsed_formats: dict[str, SpatialDataFormatType] | None = None,
+        shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
+        raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
+        convert_table_strings_to_categoricals: bool = False,
+    ) -> None:
+        """Write an element into already opened zarr groups (works with any zarr store)."""
         from spatialdata._io import (
             write_image,
             write_labels,
@@ -1296,12 +1350,14 @@ class SpatialData:
         from spatialdata._io.format import (
             PointsFormatV01,
             PointsFormatV02,
+            PointsFormatV03,
             RasterFormatV01,
             RasterFormatV02,
             RasterFormatV03,
             ShapesFormatV01,
             ShapesFormatV02,
             ShapesFormatV03,
+            ShapesFormatV04,
             TablesFormatV01,
             TablesFormatV02,
             _parse_formats,
@@ -1344,7 +1400,7 @@ class SpatialData:
             if not isinstance(element, DaskDataFrame):
                 raise TypeError(f"Element {element_name!r} of type {element_type!r} is not a points element.")
             points_format = parsed_formats["points"]
-            assert isinstance(points_format, PointsFormatV01 | PointsFormatV02)
+            assert isinstance(points_format, PointsFormatV01 | PointsFormatV02 | PointsFormatV03)
             write_points(
                 points=element,
                 group=element_group,
@@ -1354,7 +1410,7 @@ class SpatialData:
             if not isinstance(element, GeoDataFrame):
                 raise TypeError(f"Element {element_name!r} of type {element_type!r} is not a shapes element.")
             shapes_format = parsed_formats["shapes"]
-            assert isinstance(shapes_format, ShapesFormatV01 | ShapesFormatV02 | ShapesFormatV03)
+            assert isinstance(shapes_format, ShapesFormatV01 | ShapesFormatV02 | ShapesFormatV03 | ShapesFormatV04)
             write_shapes(
                 shapes=element,
                 group=element_group,
@@ -1375,6 +1431,51 @@ class SpatialData:
             )
         else:
             raise ValueError(f"Unknown element type: {element_type}")
+
+    def _write_to_store(
+        self,
+        target: zarr.abc.store.Store | zarr.Group,
+        overwrite: bool,
+        consolidate_metadata: bool,
+        sdata_formats: SpatialDataFormatType | list[SpatialDataFormatType] | None,
+        parsed_formats: dict[str, SpatialDataFormatType],
+        shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None,
+        raster_compressor: dict[Literal["lz4", "zstd"], int] | None,
+        convert_table_strings_to_categoricals: bool,
+    ) -> None:
+        """Write the object to an arbitrary zarr store or group (e.g. an Icechunk session store); see `write()`."""
+        from spatialdata._io._utils import _supports_consolidated_metadata
+        from spatialdata._io.format import resolve_formats_for_store
+
+        self._validate_all_elements()
+        parsed = resolve_formats_for_store(parsed_formats, sdata_formats)
+        container_format = parsed["SpatialData"]
+        root_group = _open_or_create_root_group(target, overwrite=overwrite, zarr_format=container_format.zarr_format)
+        self.write_attrs(zarr_group=root_group, sdata_format=container_format)  # type: ignore[arg-type]
+
+        for element_type, element_name, element in self.gen_elements():
+            element_type_group = root_group.require_group(element_type)
+            element_group = element_type_group.require_group(element_name)
+            self._write_element_to_groups(
+                element=element,
+                element_type=element_type,
+                element_name=element_name,
+                root_group=root_group,
+                element_type_group=element_type_group,
+                element_group=element_group,
+                parsed_formats=parsed,
+                shapes_geometry_encoding=shapes_geometry_encoding,
+                raster_compressor=raster_compressor,
+                convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+            )
+
+        store = root_group.store
+        if consolidate_metadata and _supports_consolidated_metadata(store):
+            import warnings
+
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=zarr.errors.ZarrUserWarning)
+                zarr.consolidate_metadata(store, path=root_group.path or None)
 
     def write_element(
         self,
@@ -2704,3 +2805,32 @@ class QueryManager:
         #  to it's default value. This could be a bit unintuitive and
         #  we may want to change make things more explicit.
         return self.bounding_box(**request.to_dict(), **kwargs)
+
+
+def _open_or_create_root_group(
+    target: zarr.abc.store.Store | zarr.Group, overwrite: bool, zarr_format: int
+) -> zarr.Group:
+    """Return the (empty) zarr group in which a SpatialData object will be written.
+
+    Raises an error if the target already contains data and ``overwrite`` is False.
+    """
+    if zarr_format not in (2, 3):
+        raise ValueError(f"Unsupported zarr format {zarr_format}; expected 2 or 3.")
+    if isinstance(target, zarr.Group):
+        if len(list(target.keys())) > 0 or len(target.attrs) > 0:
+            if not overwrite:
+                raise ValueError(
+                    f"The zarr group {target.path!r} is not empty. Use `overwrite=True` to overwrite its content."
+                )
+            for key in list(target.keys()):
+                del target[key]
+            target.attrs.clear()
+        return target
+    if not overwrite:
+        try:
+            existing = zarr.open_group(store=target, mode="r")
+        except (FileNotFoundError, zarr.errors.GroupNotFoundError):
+            existing = None
+        if existing is not None and (len(list(existing.keys())) > 0 or len(existing.attrs) > 0):
+            raise ValueError("The target zarr store is not empty. Use `overwrite=True` to overwrite its content.")
+    return zarr.create_group(store=target, overwrite=True, zarr_format=zarr_format)  # type: ignore[arg-type]

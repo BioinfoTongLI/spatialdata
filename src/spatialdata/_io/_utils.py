@@ -52,6 +52,48 @@ def _get_transformations_from_ngff_dict(
     return transformations
 
 
+def _get_raster_transformations_from_multiscales(
+    multiscales: dict[str, Any], default_coordinate_system: str = "global", generic_ome: bool = False
+) -> MappingToCoordinateSystem_t:
+    """Parse the coordinate transformations of a raster element from its (first) ``multiscales`` entry.
+
+    SpatialData stores the transformations at the top level of the ``multiscales`` metadata, with named output
+    coordinate systems. Generic OME-NGFF images (e.g. written by Fractal, ngio or ome-zarr-py) only have the
+    transformations of each scale level (``datasets[i].coordinateTransformations``). For these, the scale (and
+    translation) of the first level, which map pixel indices of the full-resolution array to physical space, are used as
+    the transformation to ``default_coordinate_system``. This fallback is only used when ``generic_ome`` is True: for
+    elements of a SpatialData container, missing top-level transformations denote a corrupted element (``KeyError``).
+    """
+    from spatialdata.transformations.transformations import Identity, Scale, Sequence, Translation
+
+    if not generic_ome:
+        return _get_transformations_from_ngff_dict(multiscales["coordinateTransformations"])
+    encoded = multiscales.get("coordinateTransformations")
+    if encoded and isinstance(encoded, list) and all("output" in t for t in encoded):
+        return _get_transformations_from_ngff_dict(encoded)
+    axes = [a["name"] if isinstance(a, dict) else str(a) for a in multiscales["axes"]]
+    transformations: list[BaseTransformation] = []
+    level0 = multiscales["datasets"][0].get("coordinateTransformations", [])
+    # top-level transformations of OME-NGFF 0.4/0.5 apply after the per-level ones
+    # only the spatial axes are part of SpatialData transformations
+    spatial = [i for i, ax in enumerate(axes) if ax in ("x", "y", "z")]
+    spatial_axes = tuple(axes[i] for i in spatial)
+    for t in [*level0, *(encoded or [])]:
+        if t.get("type") == "scale" and "scale" in t:
+            values = [float(t["scale"][i]) for i in spatial]
+            if any(v != 1.0 for v in values):
+                transformations.append(Scale(values, axes=spatial_axes))
+        elif t.get("type") == "translation" and "translation" in t:
+            values = [float(t["translation"][i]) for i in spatial]
+            if any(v != 0.0 for v in values):
+                transformations.append(Translation(values, axes=spatial_axes))
+    if len(transformations) == 0:
+        return {default_coordinate_system: Identity()}
+    if len(transformations) == 1:
+        return {default_coordinate_system: transformations[0]}
+    return {default_coordinate_system: Sequence(transformations)}
+
+
 def overwrite_coordinate_transformations_non_raster(
     group: zarr.Group, axes: tuple[ValidAxis_t, ...], transformations: MappingToCoordinateSystem_t
 ) -> None:
@@ -336,6 +378,25 @@ def _find_piece_dict(obj: dict[str, tuple[str | None]] | Task) -> dict[str, tupl
     return None
 
 
+_ZARR_DATAFRAME_READ_TASK_LABEL = "read-zarr-dataframe"
+
+
+def _collect_zarr_dataframe_backing_store(task: Any, files: list[str]) -> None:
+    """Add the store backing a lazily read Zarr-encoded dataframe (Zarr-native points) to ``files``."""
+    from spatialdata._io._dataframe_zarr import ZarrDataFrameReader
+
+    candidates = [task, getattr(task, "func", None), *getattr(task, "args", ())]
+    for candidate in candidates:
+        if isinstance(candidate, ZarrDataFrameReader):
+            root = candidate.store_root()
+            if root is not None:
+                files.append(str(UPath(root).resolve()))
+            return
+        # dask may wrap the partition function in further (sub)tasks
+        if candidate is not task and hasattr(candidate, "args"):
+            _collect_zarr_dataframe_backing_store(candidate, files)
+
+
 def _search_for_backing_files_recursively(subgraph: Any, files: list[str]) -> None:
     # see the types allowed for the dask graph here: https://docs.dask.org/en/stable/spec.html
 
@@ -361,8 +422,11 @@ def _search_for_backing_files_recursively(subgraph: Any, files: list[str]) -> No
                     # LocalStore.store does not have an attribute path, but we keep it like this for backward compat.
                     path = getattr(v.store, "path", None) or getattr(v.store, "root", None)
                     if path is None:
-                        raise TypeError(f"Cannot determine the path backing a store of type {type(v.store).__name__}.")
+                        # stores that are not backed by files or URLs (e.g. Icechunk sessions, in-memory stores)
+                        continue
                     files.append(str(UPath(path).resolve()))
+                elif name.startswith(_ZARR_DATAFRAME_READ_TASK_LABEL):
+                    _collect_zarr_dataframe_backing_store(v, files)
                 elif name.startswith("read-parquet") or name.startswith("read_parquet"):
                     # Here v is a read_parquet task with arguments and the only value is a dictionary.
                     if "piece" in v.args[0]:
@@ -532,6 +596,21 @@ def _resolve_zarr_store(path: str | Path | UPath | zarr.storage.StoreLike | zarr
         # if input is a remote UPath, map it to an FSStore
         return FsspecStore(path.path, **{**kwargs, "fs": path.fs})
     raise TypeError(f"Unsupported type: {type(path)}")
+
+
+def _get_local_store_root(store: Any) -> Path | None:
+    """Return the root directory of a local zarr store, or None for any other store."""
+    if isinstance(store, LocalStore):
+        return Path(store.root)
+    return None
+
+
+def _supports_consolidated_metadata(store: Any) -> bool:
+    """Whether zarr consolidated metadata can (and should) be written to the store.
+
+    Transactional stores such as Icechunk keep their own index of the metadata and refuse consolidation.
+    """
+    return bool(getattr(store, "supports_consolidated_metadata", True))
 
 
 class BadFileHandleMethod(Enum):

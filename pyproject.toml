@@ -77,6 +77,7 @@ dev = [
 ]
 test = [
   "coverage>=7.10",
+  "icechunk>=2",    # tests of writing to Icechunk repositories
   "pytest",
   "pytest-cov",     # For VS Code’s coverage functionality
   "pytest-mock",

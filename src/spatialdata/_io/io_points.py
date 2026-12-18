@@ -15,7 +15,13 @@ from spatialdata._io._utils import (
     overwrite_coordinate_transformations_non_raster,
 )
 from spatialdata._io.exceptions import WritingToZarrV2DeprecationWarning
-from spatialdata._io.format import CurrentPointsFormat, PointsFormats, PointsFormatType, _parse_version
+from spatialdata._io.format import (
+    CurrentPointsFormat,
+    PointsFormats,
+    PointsFormatType,
+    PointsFormatV03,
+    _parse_version,
+)
 from spatialdata.models import get_axes_names
 from spatialdata.transformations._utils import (
     _get_transformations,
@@ -24,10 +30,11 @@ from spatialdata.transformations._utils import (
 
 
 def _read_points(
-    store: str | Path,
+    store: str | Path | zarr.Group,
 ) -> DaskDataFrame:
-    """Read points from a zarr store."""
-    f = zarr.open(Path(store), mode="r")  # Path avoids zarr v3 URL-parsing special chars (e.g. #) in names
+    """Read points from a zarr store (a path to the element group, or the element group itself)."""
+    # Path avoids zarr v3 URL-parsing special chars (e.g. #) in names
+    f = store if isinstance(store, zarr.Group) else zarr.open(Path(store), mode="r")
     if not isinstance(f, zarr.Group):
         raise TypeError(f"Expected a zarr group holding a points element, got {type(f).__name__}.")
 
@@ -35,14 +42,25 @@ def _read_points(
     assert version is not None
     points_format = PointsFormats[version]
 
-    element_store = f.store_path.store
-    if not isinstance(element_store, LocalStore):
-        raise TypeError(f"Reading a points element requires a local zarr store, got {type(element_store).__name__}.")
-    store_root = element_store.root
-    path = store_root / f.path / "points.parquet"
-    # cache on remote file needed for parquet reader to work
-    # TODO: allow reading in the metadata without caching all the data
-    points = read_parquet("simplecache::" + str(path) if str(path).startswith("http") else path)
+    if isinstance(points_format, PointsFormatV03):
+        from spatialdata._io._dataframe_zarr import read_dataframe_lazy
+
+        df_group = f["points"]
+        if not isinstance(df_group, zarr.Group):
+            raise TypeError(f"Expected a zarr group holding the points dataframe, got {type(df_group).__name__}.")
+        points = read_dataframe_lazy(df_group)
+    else:
+        element_store = f.store_path.store
+        if not isinstance(element_store, LocalStore):
+            raise TypeError(
+                f"Reading a points element stored with the Parquet-based format {version} requires a local zarr "
+                f"store, got {type(element_store).__name__}."
+            )
+        store_root = element_store.root
+        path = store_root / f.path / "points.parquet"
+        # cache on remote file needed for parquet reader to work
+        # TODO: allow reading in the metadata without caching all the data
+        points = read_parquet("simplecache::" + str(path) if str(path).startswith("http") else path)
     assert isinstance(points, DaskDataFrame)
 
     ngff_transformations = f.attrs.asdict()["coordinateTransformations"]
@@ -84,11 +102,17 @@ def write_points(
     transformations = _get_transformations(points)
     assert transformations is not None  # mypy: validate_element() in _write_element guarantees this
 
-    element_store = group.store_path.store
-    if not isinstance(element_store, LocalStore):
-        raise TypeError(f"Writing a points element requires a local zarr store, got {type(element_store).__name__}.")
-    store_root = element_store.root
-    path = store_root / group.path / "points.parquet"
+    zarr_native = isinstance(element_format, PointsFormatV03)
+    if not zarr_native:
+        element_store = group.store_path.store
+        if not isinstance(element_store, LocalStore):
+            raise TypeError(
+                f"Writing a points element with the Parquet-based format {element_format.spatialdata_format_version} "
+                f"requires a local zarr store, got {type(element_store).__name__}. Use the Zarr-native format "
+                "`PointsFormatV03` to write to other stores."
+            )
+        store_root = element_store.root
+        path = store_root / group.path / "points.parquet"
 
     # The following code iterates through all columns in the 'points' DataFrame. If the column's datatype is
     # 'category', it checks whether the categories of this column are known. If not, it explicitly converts the
@@ -103,7 +127,12 @@ def write_points(
 
     points_without_transform = points.copy()
     del points_without_transform.attrs["transform"]
-    points_without_transform.to_parquet(path)
+    if zarr_native:
+        from spatialdata._io._dataframe_zarr import write_dataframe
+
+        write_dataframe(group, "points", points_without_transform)
+    else:
+        points_without_transform.to_parquet(path)
 
     attrs: dict[str, Any] = dict(element_format.attrs_to_dict(points.attrs))
     attrs["version"] = element_format.spatialdata_format_version
