@@ -12,6 +12,7 @@ _submodules = {
     "dataloader",
     "datasets",
     "hcs",
+    "icechunk",
     "models",
     "transformations",
 }
@@ -153,7 +154,7 @@ def __dir__() -> list[str]:
 
 if TYPE_CHECKING:
     # submodules
-    from spatialdata import dataloader, datasets, hcs, models, transformations
+    from spatialdata import dataloader, datasets, hcs, icechunk, models, transformations
 
     # _core._deepcopy
     from spatialdata._core._deepcopy import deepcopy

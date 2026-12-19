@@ -39,6 +39,7 @@ dependencies = [
   "distributed>=2026.3",
   "fsspec[http,s3]",
   "geopandas>=0.14",
+  "icechunk>=2",
   "multiscale-spatial-image==2.0.3",
   "networkx",
   "numba>=0.55",
@@ -78,10 +79,10 @@ dev = [
 ]
 test = [
   "coverage>=7.10",
-  "icechunk>=2",    # tests of writing to Icechunk repositories
-  "ngio>=1.1",      # tests of the interoperability of HCS plates with Fractal
+  "moto[server]>=5", # tests of referencing data on S3
+  "ngio>=1.1",       # tests of the interoperability of HCS plates with Fractal
   "pytest",
-  "pytest-cov",     # For VS Code’s coverage functionality
+  "pytest-cov",      # For VS Code’s coverage functionality
   "pytest-mock",
   "pytest-xdist",
   "torch",
@@ -347,6 +348,11 @@ follow_untyped_imports = true
 # `no_implicit_reexport` is meant to discipline our own public API.
 # Third-party packages re-export freely, so applying it to them only produces false positives.
 implicit_reexport = true
+
+# Installed, but shipping no `py.typed` marker, and too loosely typed to infer types from its source.
+[[tool.mypy.overrides]]
+module = [ "fsspec.*" ]
+ignore_missing_imports = true
 
 # Optional dependencies that are not installed when the type check runs.
 [[tool.mypy.overrides]]

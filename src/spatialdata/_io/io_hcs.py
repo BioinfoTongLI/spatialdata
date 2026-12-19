@@ -52,9 +52,12 @@ from spatialdata.models import TableModel, get_axes_names, get_table_keys
 from spatialdata.models.models import ATTRS_KEY
 
 if TYPE_CHECKING:
+    import icechunk
+
     from spatialdata._core.hcs import SpatialDataPlate, SpatialDataScreen
     from spatialdata._core.spatialdata import SpatialData
     from spatialdata._io.format import SpatialDataFormatType
+    from spatialdata._io.io_icechunk import ReferenceReport
     from spatialdata.models import SpatialElement
     from spatialdata.transformations import BaseTransformation
 
@@ -1076,16 +1079,7 @@ def append_plate(
         root = zarr.open_group(store, mode="a", zarr_format=3, use_consolidated=False)
     if _get_local_store_root(root.store) is None:
         parsed = resolve_formats_for_store(parsed, sdata_formats)
-    if not is_screen_group(root):
-        if len(list(root.keys())) or is_plate_group(root):
-            raise ValueError(f"The zarr group {root.path!r} is not empty and is not a screen.")
-        root.attrs.put(_screen_attrs({}, []))
-    screen_meta = dict(_attrs(root)[SCREEN_ATTRS_KEY])
-    plate_names = [str(n) for n in screen_meta.get("plates", [])]
-    if name in root:
-        if not overwrite:
-            raise ValueError(f"The screen already has a plate {name!r}. Use `overwrite=True` to replace it.")
-        del root[name]
+    plate_names = _prepare_screen_for_plate(root, name, overwrite)
     _write_plate_to_group(
         plate,
         root.create_group(name),
@@ -1097,12 +1091,93 @@ def append_plate(
         raster_compressor=raster_compressor,
         convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
     )
+    _register_plate_in_screen(root, name, plate_names, consolidate_metadata)
+
+
+def _prepare_screen_for_plate(root: zarr.Group, name: str, overwrite: bool) -> list[str]:
+    """Make `root` a screen (if empty) ready to receive the plate `name`; returns the names of its plates."""
+    if not is_screen_group(root):
+        if len(list(root.keys())) or is_plate_group(root):
+            raise ValueError(f"The zarr group {root.path!r} is not empty and is not a screen.")
+        root.attrs.put(_screen_attrs({}, []))
+    screen_meta = dict(_attrs(root)[SCREEN_ATTRS_KEY])
+    plate_names = [str(n) for n in screen_meta.get("plates", [])]
+    if name in root:
+        if not overwrite:
+            raise ValueError(f"The screen already has a plate {name!r}. Use `overwrite=True` to replace it.")
+        del root[name]
+    return plate_names
+
+
+def _register_plate_in_screen(root: zarr.Group, name: str, plate_names: list[str], consolidate_metadata: bool) -> None:
     if name not in plate_names:
         plate_names.append(name)
     root = _fresh(root)
     attrs = {k: v for k, v in _attrs(root).items() if k != SCREEN_ATTRS_KEY}
     root.attrs.put(_screen_attrs(attrs, plate_names))
     _consolidate(root, consolidate_metadata)
+
+
+def register_plate(
+    store: icechunk.IcechunkStore,
+    source: str | Path,
+    name: str | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+    checksum: bool = True,
+    upgrade_ome: bool = True,
+    overwrite: bool = False,
+) -> ReferenceReport:
+    """Add an existing OME-NGFF HCS plate (e.g. written by Fractal, on S3) to an Icechunk repository without copying it.
+
+    The metadata of the plate is written into the repository (OME-NGFF 0.4 plates are converted to OME-NGFF 0.5),
+    its images and labels are referenced (the data stays where it is), and the arrays that cannot be referenced (the
+    strings of Zarr v2 tables) are copied. See :func:`spatialdata.icechunk.reference_zarr`. The plate can then be read
+    with :func:`read_plate` or, as part of a screen, with :func:`read_screen`.
+
+    Parameters
+    ----------
+    store
+        The store of a writable Icechunk session (call ``session.commit()`` afterwards). The repository must be allowed
+        to reference the location of the plate (see :func:`spatialdata.icechunk.create_repository`).
+    source
+        URL or path of the plate, e.g. ``"s3://bucket-a/plate_1.zarr"``.
+    name
+        Name of the plate in the screen held by the repository (e.g. ``"plate_001"``); the plate is added to the
+        screen, which is created if the repository is empty. If None, the plate is placed at the root of the
+        repository (which must be empty).
+    storage_options
+        Options of the ``fsspec`` filesystem used to list the source (e.g. S3 credentials).
+    checksum
+        Whether to store the last-modified time of each referenced object, so that reading fails if it is modified.
+    upgrade_ome
+        Whether to convert OME-NGFF 0.4 metadata to OME-NGFF 0.5.
+    overwrite
+        Whether to replace a plate with the same name.
+
+    Returns
+    -------
+    A summary of what was referenced and copied.
+    """
+    from spatialdata._core.hcs import _validate_plate_name
+    from spatialdata._io.io_icechunk import _open_source_group, reference_zarr
+
+    if not is_plate_group(_open_source_group(source, storage_options)):
+        raise ValueError(f"{source!r} is not an OME-NGFF HCS plate.")
+    root = zarr.open_group(store, mode="a", zarr_format=3, use_consolidated=False)
+    if name is None:
+        if len(list(root.keys())) or len(root.attrs):
+            raise ValueError("The store is not empty: give a `name` to add the plate to the screen of the store.")
+        report = reference_zarr(
+            source, store, storage_options=storage_options, checksum=checksum, upgrade_ome=upgrade_ome
+        )
+    else:
+        _validate_plate_name(name)
+        plate_names = _prepare_screen_for_plate(root, name, overwrite)
+        report = reference_zarr(
+            source, store, path=name, storage_options=storage_options, checksum=checksum, upgrade_ome=upgrade_ome
+        )
+        _register_plate_in_screen(root, name, plate_names, consolidate_metadata=False)
+    return report
 
 
 def _discover_plates(root: zarr.Group) -> list[str]:

@@ -12,7 +12,7 @@ from spatialdata._core.hcs import (
     roi_table_to_shapes,
     shapes_to_roi_table,
 )
-from spatialdata._io.io_hcs import append_plate, read_plate, read_screen
+from spatialdata._io.io_hcs import append_plate, read_plate, read_screen, register_plate
 
 __all__ = [
     "SpatialDataPlate",
@@ -20,6 +20,7 @@ __all__ = [
     "append_plate",
     "read_plate",
     "read_screen",
+    "register_plate",
     "roi_table_to_shapes",
     "shapes_to_roi_table",
 ]

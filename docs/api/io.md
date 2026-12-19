@@ -31,6 +31,56 @@ sdata = sd.read_zarr(repo.readonly_session("main").store)
 When the target is not a local directory, points and shapes are written with Zarr-native formats (see
 {doc}`data_formats`), and consolidated metadata is skipped for stores that do not support it.
 
+### Referencing existing data without copying it
+
+Writing to a repository copies the data. Data that already exists as Zarr (e.g. OME-Zarr plates written by Fractal on
+S3) can instead be *referenced*: the {mod}`spatialdata.icechunk` module writes the metadata into the repository and
+stores, for each chunk, a reference to the object that holds it (Icechunk "virtual chunks"). The data stays where it is,
+and the repository, typically a few kilobytes, adds versioning and a single entry point for data spread over several
+locations (e.g. several buckets).
+
+```python
+import icechunk
+from spatialdata.hcs import read_screen, register_plate
+from spatialdata.icechunk import create_repository, open_repository
+
+storage = icechunk.s3_storage(bucket="catalog", prefix="screen_1", from_env=True)
+# the repository may only reference the locations it is created for
+repo = create_repository(storage, sources=["s3://bucket-a/", "s3://bucket-b/"])
+session = repo.writable_session("main")
+register_plate(session.store, "s3://bucket-a/plate_1.zarr", name="plate_1")
+register_plate(session.store, "s3://bucket-b/plate_2.zarr", name="plate_2")
+session.commit("register plates 1 and 2")
+
+# later, or elsewhere
+screen = read_screen(open_repository(storage).readonly_session("main").store)
+```
+
+- OME-NGFF 0.4 (Zarr v2) metadata is converted to OME-NGFF 0.5 (Zarr v3) in the repository; the chunks of Zarr v2
+  arrays are referenced as they are when their codecs exist in Zarr v3 (Blosc, Zstd, Gzip, no compression), and are
+  copied otherwise (e.g. the strings of Zarr v2 tables). Sharded Zarr v3 arrays are referenced shard by shard.
+- References assume write-once data: by default the last-modified time of each referenced object is stored, and
+  reading a chunk whose object has been modified since fails instead of returning different data. Register the data
+  again after modifying it.
+- Credentials to read the referenced data are not stored in the repository: they are read from the environment by
+  default, or passed to {func}`~spatialdata.icechunk.open_repository`. Non-default object store settings (e.g. an S3
+  region or endpoint) are passed to {func}`~spatialdata.icechunk.create_repository` and stored in the repository.
+- {func}`~spatialdata.icechunk.reference_spatialdata` does the same for a SpatialData object written as Zarr v3; its
+  Parquet points and shapes cannot be referenced (Icechunk only stores Zarr) and are converted to Zarr-native formats,
+  which requires a local source. {func}`~spatialdata.icechunk.reference_zarr` references any Zarr hierarchy.
+- To export plain Zarr instead (e.g. to share a self-contained copy), write to a path as usual.
+
+```{eval-rst}
+.. currentmodule:: spatialdata.icechunk
+
+.. autofunction:: create_repository
+.. autofunction:: open_repository
+.. autofunction:: reference_spatialdata
+.. autofunction:: reference_zarr
+.. autofunction:: upgrade_ome_attrs
+.. autoclass:: ReferenceReport
+```
+
 ## High-content screening (HCS) plates and screens
 
 The {mod}`spatialdata.hcs` module represents multi-well plates as a layer on top of SpatialData objects:
@@ -68,6 +118,7 @@ sdata = screen.to_spatialdata(plates=["plate_1"], wells=["B/03"])  # a single Sp
 .. autofunction:: read_plate
 .. autofunction:: read_screen
 .. autofunction:: append_plate
+.. autofunction:: register_plate
 .. autofunction:: roi_table_to_shapes
 .. autofunction:: shapes_to_roi_table
 ```
