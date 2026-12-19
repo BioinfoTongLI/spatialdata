@@ -44,6 +44,7 @@ dependencies = [
   "numba>=0.55",
   "numpy",
   "ome-zarr>=0.16",
+  "ome-zarr-models>=1.9",
   "pandas",
   "pooch",
   "pyarrow",

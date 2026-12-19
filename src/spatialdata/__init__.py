@@ -11,6 +11,7 @@ __version__ = version("spatialdata")
 _submodules = {
     "dataloader",
     "datasets",
+    "hcs",
     "models",
     "transformations",
 }
@@ -43,10 +44,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     # _core.operations.vectorize
     "to_circles": "spatialdata._core.operations.vectorize",
     "to_polygons": "spatialdata._core.operations.vectorize",
-    # _core.hcs
-    "SpatialDataPlate": "spatialdata._core.hcs",
-    "roi_table_to_shapes": "spatialdata._core.hcs",
-    "shapes_to_roi_table": "spatialdata._core.hcs",
     # _core.query._utils
     "get_bounding_box_corners": "spatialdata._core.query._utils",
     # _core.query.relational_query
@@ -67,8 +64,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "get_dask_backing_files": "spatialdata._io._utils",
     # _io.format
     "SpatialDataFormatType": "spatialdata._io.format",
-    # _io.io_hcs
-    "read_plate": "spatialdata._io.io_hcs",
     # _io.io_zarr
     "read_zarr": "spatialdata._io.io_zarr",
     # _utils
@@ -107,10 +102,6 @@ __all__ = [
     # _core.operations.vectorize
     "to_circles",
     "to_polygons",
-    # _core.hcs
-    "SpatialDataPlate",
-    "roi_table_to_shapes",
-    "shapes_to_roi_table",
     # _core.query._utils
     "get_bounding_box_corners",
     # _core.query.relational_query
@@ -131,8 +122,6 @@ __all__ = [
     "get_dask_backing_files",
     # _io.format
     "SpatialDataFormatType",
-    # _io.io_hcs
-    "read_plate",
     # _io.io_zarr
     "read_zarr",
     # _utils
@@ -164,7 +153,7 @@ def __dir__() -> list[str]:
 
 if TYPE_CHECKING:
     # submodules
-    from spatialdata import dataloader, datasets, models, transformations
+    from spatialdata import dataloader, datasets, hcs, models, transformations
 
     # _core._deepcopy
     from spatialdata._core._deepcopy import deepcopy
@@ -180,9 +169,6 @@ if TYPE_CHECKING:
 
     # _core.data_extent
     from spatialdata._core.data_extent import are_extents_equal, get_extent
-
-    # _core.hcs
-    from spatialdata._core.hcs import SpatialDataPlate, roi_table_to_shapes, shapes_to_roi_table
 
     # _core.operations.aggregate
     from spatialdata._core.operations.aggregate import aggregate
@@ -228,9 +214,6 @@ if TYPE_CHECKING:
 
     # _io.format
     from spatialdata._io.format import SpatialDataFormatType
-
-    # _io.io_hcs
-    from spatialdata._io.io_hcs import read_plate
 
     # _io.io_zarr
     from spatialdata._io.io_zarr import read_zarr

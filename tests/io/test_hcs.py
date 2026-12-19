@@ -1,4 +1,4 @@
-"""High-content screening (HCS) plates: OME-NGFF HCS layout, Fractal/ngio interoperability, Icechunk."""
+"""High-content screening (HCS) plates and screens: OME-NGFF HCS layout, Fractal/ngio interoperability, Icechunk."""
 
 from __future__ import annotations
 
@@ -11,15 +11,17 @@ import pytest
 import zarr
 from anndata import AnnData
 
-from spatialdata import (
-    SpatialData,
+from spatialdata import SpatialData, get_values, read_zarr
+from spatialdata.datasets import blobs
+from spatialdata.hcs import (
     SpatialDataPlate,
-    get_values,
+    SpatialDataScreen,
+    append_plate,
     read_plate,
+    read_screen,
     roi_table_to_shapes,
     shapes_to_roi_table,
 )
-from spatialdata.datasets import blobs
 from spatialdata.models import TableModel, get_axes_names
 from spatialdata.testing import assert_spatial_data_objects_are_identical
 from spatialdata.transformations import Affine, Identity, Scale, get_transformation, set_transformation
@@ -83,7 +85,7 @@ def test_plate_container(plate: SpatialDataPlate) -> None:
     assert plate.rows == ["B", "C"]
     assert plate.columns == ["03", "05"]
     assert plate.well_keys == ["B/03", "C/05"]
-    assert list(plate["B/03"]) == ["0", "1"]
+    assert list(plate.get_well("B/03")) == ["0", "1"]
     assert isinstance(plate["C/05/0"], SpatialData)
     assert "B/03" in plate and "B/03/1" in plate and "D/01" not in plate
     plate["D/01/0"] = _field()
@@ -135,8 +137,10 @@ def test_plate_layout_is_ome_ngff(plate: SpatialDataPlate, tmp_path: Path) -> No
     # the full SpatialData transformations are kept
     assert _attrs(field / "zarr.json")["spatialdata_attrs"]["coordinateTransformations"]
 
+    # OME-NGFF image-labels must have as many resolution levels as the image: the multiscale labels are SpatialData-only
     labels = _attrs(field / "labels" / "zarr.json")["ome"]
-    assert labels == {"version": "0.5", "labels": ["blobs_labels", "blobs_multiscale_labels"]}
+    assert labels == {"version": "0.5", "labels": ["blobs_labels"]}
+    assert _attrs(field / "zarr.json")["spatialdata_field"]["other_labels"] == ["blobs_multiscale_labels"]
     label = _attrs(field / "labels" / "blobs_labels" / "zarr.json")["ome"]
     assert label["image-label"]["source"] == {"image": "../../"}
     # the other image, points and shapes are SpatialData elements in subgroups
@@ -244,23 +248,178 @@ def test_plate_icechunk(plate: SpatialDataPlate, tmp_path: Path) -> None:
     assert first.message == "remove polygons from C/05/0"
 
 
+def test_plate_is_valid_ome_zarr(plate: SpatialDataPlate, tmp_path: Path) -> None:
+    from ome_zarr_models import open_ome_zarr
+    from ome_zarr_models.v05.hcs import HCS
+
+    path = tmp_path / "plate.zarr"
+    plate.write(path)
+    model = open_ome_zarr(zarr.open_group(path, mode="r"))
+    assert isinstance(model, HCS)
+    assert model.n_wells == 2
+    assert [image.path for image in model.get_well_group(0).ome_attributes.well.images] == ["0", "1"]
+    with pytest.raises(ValueError, match="spatialdata.hcs.read_plate"):
+        read_zarr(path)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# screens
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def screen() -> SpatialDataScreen:
+    plate_map = AnnData(
+        obs=pd.DataFrame(
+            {"plate": ["p1", "p1", "p2"], "well": ["B/03", "C/05", "B/03"], "compound": ["DMSO", "drug", "DMSO"]}
+        )
+    )
+    return SpatialDataScreen(
+        {
+            "p1": SpatialDataPlate({k: _field() for k in FIELD_KEYS}, name="plate_1"),
+            "p2": SpatialDataPlate({"B/03/0": _field()}, name="plate_2"),
+        },
+        tables={"plate_map": plate_map},
+        attrs={"screen": "test"},
+    )
+
+
+def assert_screens_are_identical(screen0: SpatialDataScreen, screen1: SpatialDataScreen) -> None:
+    assert screen0.plate_names == screen1.plate_names
+    assert set(screen0.tables) == set(screen1.tables)
+    assert screen0.attrs == screen1.attrs
+    for name in screen0:
+        assert_plates_are_identical(screen0[name], screen1[name])
+
+
+def test_screen_roundtrip(screen: SpatialDataScreen, tmp_path: Path) -> None:
+    path = tmp_path / "screen.zarr"
+    screen.write(path)
+    assert (path / "p1" / "B" / "03" / "0").exists()
+    read = read_screen(path)
+    assert read.plate_names == ["p1", "p2"]
+    # plates are read lazily
+    assert not read.is_loaded("p1") and "not loaded" in repr(read)
+    assert_screens_are_identical(screen, read)
+    assert read.is_loaded("p1")
+    assert read.tables["plate_map"].obs["compound"].tolist() == ["DMSO", "drug", "DMSO"]
+    read = read_screen(path, plates=["p2"], wells=["B/03"])
+    assert read.plate_names == ["p2"] and list(read["p2"]) == ["B/03/0"]
+    with pytest.raises(ValueError, match="read_screen"):
+        read_zarr(path)
+    # each plate of the screen is a standard OME-NGFF plate
+    assert_plates_are_identical(screen["p1"], read_plate(path / "p1"))
+
+
+def test_append_plate_icechunk(screen: SpatialDataScreen, tmp_path: Path) -> None:
+    icechunk = pytest.importorskip("icechunk")
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "repo")))
+    for name in screen:
+        session = repo.writable_session("main")
+        append_plate(session.store, name, screen[name])
+        session.commit(f"add {name}")
+    assert [s.message for s in repo.ancestry(branch="main")][:2] == ["add p2", "add p1"]
+    read = read_screen(repo.readonly_session("main").store)
+    assert read.plate_names == ["p1", "p2"]
+    for name in screen:
+        assert_plates_are_identical(screen[name], read[name])
+    session = repo.writable_session("main")
+    with pytest.raises(ValueError, match="already has a plate"):
+        append_plate(session.store, "p1", screen["p1"])
+    with pytest.raises(ValueError, match="Invalid plate name"):
+        append_plate(session.store, "tables", screen["p1"])
+
+
+def test_screen_from_plate_stores(screen: SpatialDataScreen, tmp_path: Path) -> None:
+    """Plates in different locations, e.g. different buckets: a local directory, a memory store, an Icechunk repo."""
+    icechunk = pytest.importorskip("icechunk")
+    screen["p1"].write(tmp_path / "p1.zarr")
+    memory = zarr.storage.MemoryStore()
+    screen["p2"].write(memory)
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "repo")))
+    session = repo.writable_session("main")
+    screen["p1"].write(session.store)
+    session.commit("p3")
+    stores = {"p1": tmp_path / "p1.zarr", "p2": memory, "p3": repo.readonly_session("main").store}
+    read = SpatialDataScreen.from_plate_stores(stores)
+    assert not any(read.is_loaded(n) for n in read)
+    assert_plates_are_identical(screen["p2"], read["p2"])
+    assert_plates_are_identical(screen["p1"], read["p3"])
+    features = read.gather_tables("table")
+    assert features.obs["plate"].value_counts().to_dict() == {"p1": 33, "p3": 33, "p2": 11}
+
+
+def test_screen_to_spatialdata(screen: SpatialDataScreen) -> None:
+    sdata = screen.to_spatialdata(wells=["B/03"], spacing=100.0)
+    assert set(sdata.images) == {
+        f"{p}_{f}_{i}"
+        for p, f in [("p1", "B03_0"), ("p1", "B03_1"), ("p2", "B03_0")]
+        for i in ("blobs_image", "blobs_multiscale_image")
+    }
+    assert set(sdata.coordinate_systems) == {"p1_B03_0", "p1_B03_1", "p2_B03_0", "screen"}
+    assert "plate_map" in sdata.tables
+    # p2 is placed below p1 (p1 has 2 rows, plus one empty row)
+    t = get_transformation(sdata["p2_B03_0_blobs_image"], to_coordinate_system="screen")
+    np.testing.assert_allclose(t.to_affine_matrix(("x", "y"), ("x", "y"))[:2, 2], [0, 3 * 100.0])
+    back = SpatialDataScreen.from_spatialdata(sdata)
+    assert back.plate_names == ["p1", "p2"]
+    assert list(back["p1"]) == ["B/03/0", "B/03/1"]
+    assert back.attrs == screen.attrs and set(back.tables) == {"plate_map"}
+    for key in back["p1"]:
+        assert_fields_are_identical(screen["p1"][key], back["p1"][key])
+    with pytest.raises(ValueError, match="2 plates"):
+        SpatialDataPlate.from_spatialdata(sdata)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # conversion
 # ---------------------------------------------------------------------------------------------------------------------
 
 
 def test_plate_to_spatialdata(plate: SpatialDataPlate) -> None:
+    plate.tables["conditions"] = AnnData(obs=pd.DataFrame({"compound": ["DMSO", "drug"]}, index=["B/03", "C/05"]))
+    plate["B/03/0"].attrs["acquired_by"] = "robot"
     sdata = plate.to_spatialdata(spacing=100.0)
-    assert "B03_1_blobs_image" in sdata.images
-    assert set(sdata.coordinate_systems) == {"plate", "B03_0_global", "B03_1_global", "C05_0_global"}
-    table = sdata["B03_0_table"]
-    assert table.uns["spatialdata_attrs"]["region"] == "B03_0_blobs_labels"
+    assert "B03_1_blobs_image" in sdata.images and "conditions" in sdata.tables
+    assert set(sdata.coordinate_systems) == {"plate", "B03_0", "B03_1", "C05_0"}
+    assert sdata["B03_0_table"].uns["spatialdata_attrs"]["region"] == "B03_0_blobs_labels"
+
+    def offset(name: str) -> np.ndarray:
+        t = get_transformation(sdata[name], to_coordinate_system="plate")
+        return t.to_affine_matrix(input_axes=("x", "y"), output_axes=("x", "y"))[:2, 2]
+
     # well C/05 is in the second row and column of the plate grid; each well has room for 2 fields
-    t = get_transformation(sdata["C05_0_blobs_image"], to_coordinate_system="plate")
-    matrix = t.to_affine_matrix(input_axes=("x", "y"), output_axes=("x", "y"))
-    np.testing.assert_allclose(matrix[:2, 2], [1 * 2 * 100.0, 1 * 100.0])
-    t = get_transformation(sdata["B03_1_blobs_image"], to_coordinate_system="plate")
-    np.testing.assert_allclose(t.to_affine_matrix(input_axes=("x", "y"), output_axes=("x", "y"))[:2, 2], [100.0, 0])
+    np.testing.assert_allclose(offset("C05_0_blobs_image"), [1 * 2 * 100.0, 1 * 100.0])
+    np.testing.assert_allclose(offset("B03_1_blobs_image"), [100.0, 0])
+
+    back = SpatialDataPlate.from_spatialdata(sdata)
+    assert_plates_are_identical(plate, back)
+    assert back["B/03/0"].attrs == {"acquired_by": "robot"}
+    assert set(back.tables) == {"conditions"}
+
+    # a subset; elements removed from or added to the flattened object
+    sdata = plate.to_spatialdata(fields=["C/05/0"])
+    assert set(sdata.coordinate_systems) == {"plate", "C05_0"}
+    del sdata["C05_0_blobs_points"]
+    sdata["summary"] = AnnData(obs=pd.DataFrame(index=["a"]))
+    back = SpatialDataPlate.from_spatialdata(sdata)
+    assert list(back) == ["C/05/0"] and "blobs_points" not in back["C/05/0"].points
+    assert set(back.tables) == {"conditions", "summary"}
+    with pytest.raises(ValueError, match="No field"):
+        plate.to_spatialdata(wells=["D/01"])
+
+
+def test_plate_gather_tables(plate: SpatialDataPlate) -> None:
+    features = plate.gather_tables("table")
+    n = plate["B/03/0"]["table"].n_obs
+    assert features.n_obs == 3 * n
+    assert features.obs["field"].value_counts().to_dict() == dict.fromkeys(FIELD_KEYS, n)
+    assert features.obs["well"].cat.categories.tolist() == ["B/03", "C/05"]
+    assert (features.obs["plate"] == "test_plate").all()
+    assert features.obs_names.is_unique and "spatialdata_attrs" not in features.uns
+    assert plate.gather_tables("table", wells=["C/05"]).n_obs == n
+    with pytest.raises(ValueError, match="No field has a table"):
+        plate.gather_tables("missing")
 
 
 def test_roi_tables(plate: SpatialDataPlate) -> None:
@@ -375,7 +534,7 @@ def test_ngio_reads_spatialdata_plate(plate: SpatialDataPlate, tmp_path: Path) -
     image = container.get_image()
     assert (image.pixel_size.x, image.pixel_size.y) == (0.5, 0.5)
     np.testing.assert_array_equal(image.get_array(), plate["B/03/0"]["blobs_image"].values)
-    assert container.list_labels() == ["blobs_labels", "blobs_multiscale_labels"]
+    assert container.list_labels() == ["blobs_labels"]
     np.testing.assert_array_equal(
         container.get_label("blobs_labels").get_array(), plate["B/03/0"]["blobs_labels"].values
     )

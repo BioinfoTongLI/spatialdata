@@ -28,9 +28,9 @@ tables become SpatialData tables annotating the corresponding labels element.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, assert_type, cast
 
 import numpy as np
 import pandas as pd
@@ -52,11 +52,14 @@ from spatialdata.models import TableModel, get_axes_names, get_table_keys
 from spatialdata.models.models import ATTRS_KEY
 
 if TYPE_CHECKING:
-    from spatialdata._core.hcs import SpatialDataPlate
+    from spatialdata._core.hcs import SpatialDataPlate, SpatialDataScreen
     from spatialdata._core.spatialdata import SpatialData
     from spatialdata._io.format import SpatialDataFormatType
+    from spatialdata.models import SpatialElement
+    from spatialdata.transformations import BaseTransformation
 
 PLATE_ATTRS_KEY = "spatialdata_plate"
+SCREEN_ATTRS_KEY = "spatialdata_screen"
 FIELD_ATTRS_KEY = "spatialdata_field"
 PLATE_FORMAT_VERSION = "0.1"
 OME_VERSION = "0.5"
@@ -119,6 +122,15 @@ def _sorted_field_keys(keys: Iterable[str]) -> list[str]:
     return sorted(keys, key=key)
 
 
+def _get_transformations(element: SpatialElement) -> dict[str, BaseTransformation]:
+    from spatialdata.transformations import BaseTransformation, get_transformation
+
+    transformations = get_transformation(element, get_all=True)
+    assert not isinstance(transformations, BaseTransformation)
+    assert_type(transformations, dict[str, BaseTransformation])
+    return transformations
+
+
 def split_field_key(key: str) -> tuple[str, str, str]:
     """Split a field key ``"<row>/<column>/<field>"`` into its components."""
     parts = key.strip("/").split("/")
@@ -140,11 +152,8 @@ def _physical_scale_translation(
     Returns the scale and translation, and whether the transformation is exactly represented by them (i.e. is a scaling
     followed by a translation, without rotation, shear or axis permutation).
     """
-    from spatialdata.transformations import get_transformation
-
     spatial_axes = tuple(ax for ax in get_axes_names(element) if ax in ("x", "y", "z"))
-    transformations = get_transformation(element, get_all=True)
-    assert isinstance(transformations, dict)
+    transformations = _get_transformations(element)
     if coordinate_system not in transformations:
         return dict.fromkeys(spatial_axes, 1.0), dict.fromkeys(spatial_axes, 0.0), len(transformations) == 0
     t = transformations[coordinate_system]
@@ -488,6 +497,10 @@ def _read_tables(parent: zarr.Group, label_names: Iterable[str]) -> dict[str, An
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+def _n_levels(element: DataArray | DataTree) -> int:
+    return len(element.children) if isinstance(element, DataTree) else 1
+
+
 def write_field(
     sdata: SpatialData,
     group: zarr.Group,
@@ -561,15 +574,26 @@ def write_field(
             element_group = labels_group[name]  # type: ignore[assignment]
             _standardize_raster_metadata(element_group, element, "labels", coordinate_system, space_unit)  # type: ignore[arg-type]
 
+    # OME-NGFF requires the image-labels to have the same number of resolution levels as the image: the other labels
+    # are only listed in the SpatialData metadata of the field (OME-NGFF readers ignore them)
+    n_levels = _n_levels(image)
+    ome_labels = [name for name, labels in sdata.labels.items() if _n_levels(labels) == n_levels]
+    other_labels = [name for name in sdata.labels if name not in ome_labels]
+    if other_labels:
+        logger.info(
+            f"The labels {other_labels} do not have the same number of resolution levels as the image "
+            f"{primary_image!r} ({n_levels}): they are not listed as OME-NGFF image-labels (only SpatialData reads them)."
+        )
     if len(sdata.labels):
         # OME-NGFF 0.5 requires the version in every group holding OME metadata
-        labels_group = _fresh(group["labels"])  # type: ignore[arg-type]
-        labels_attrs = labels_group.attrs.asdict()
-        labels_attrs["ome"] = {"version": OME_VERSION, "labels": list(sdata.labels.keys())}
+        labels_group = _fresh(_get_group(group, "labels"))
+        labels_attrs = _attrs(labels_group)
+        labels_attrs["ome"] = {"version": OME_VERSION, "labels": ome_labels}
         labels_group.attrs.put(labels_attrs)
 
     if len(sdata.tables):
-        _write_tables(sdata.tables, group, sdata.labels.keys(), convert_table_strings_to_categoricals)
+        # only tables annotating OME-NGFF image-labels get the Fractal table attributes
+        _write_tables(sdata.tables, group, ome_labels, convert_table_strings_to_categoricals)
 
     from spatialdata import __version__
 
@@ -579,6 +603,7 @@ def write_field(
         "primary_image": primary_image,
         "spatialdata_software_version": __version__,
         "attrs": dict(sdata.attrs),
+        **({"other_labels": other_labels} if other_labels else {}),
     }
 
 
@@ -631,6 +656,7 @@ def read_field(
         assert isinstance(labels_group, zarr.Group)
         listed = _ome_attrs(labels_group).get("labels")
         label_names = [str(n) for n in listed] if isinstance(listed, list) else _child_groups(labels_group)
+        label_names += [str(n) for n in field_attrs.get("other_labels", []) if str(n) not in label_names]
         if "labels" in selector:
             for name in label_names:
                 if name in labels_group:
@@ -658,10 +684,54 @@ def read_field(
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def _open_plate_root(
-    target: str | Path | zarr.abc.store.Store | zarr.Group, overwrite: bool
-) -> tuple[zarr.Group, bool]:
-    """Open (create) the root group of a plate; returns the group and whether it is in a local directory."""
+def is_plate_group(group: zarr.Group) -> bool:
+    """Whether a zarr group holds an OME-NGFF HCS plate (``ome.plate`` for OME-NGFF 0.5, ``plate`` for 0.4)."""
+    return isinstance(_ome_attrs(group).get("plate"), Mapping)
+
+
+def is_screen_group(group: zarr.Group) -> bool:
+    """Whether a zarr group holds a screen (a collection of plates) written by SpatialData."""
+    return isinstance(_attrs(group).get(SCREEN_ATTRS_KEY), Mapping)
+
+
+def _validate_ome(model: Any, attrs: Mapping[str, Any], what: str) -> None:
+    """Validate OME-NGFF metadata with ``ome-zarr-models``; invalid metadata is reported but tolerated when reading."""
+    import pydantic
+
+    try:
+        model.model_validate(dict(attrs))
+    except pydantic.ValidationError as e:
+        logger.warning(f"The OME-NGFF metadata of {what} is not valid; reading it anyway. Details: {e}")
+
+
+def _validate_plate_attrs(root: zarr.Group) -> None:
+    attrs = _attrs(root)
+    ome = attrs.get("ome")
+    if isinstance(ome, Mapping):
+        from ome_zarr_models.v05.hcs import HCSAttrs as HCSAttrsV05
+
+        _validate_ome(HCSAttrsV05, ome, f"the plate {root.path!r}")
+    else:
+        from ome_zarr_models.v04.hcs import HCSAttrs as HCSAttrsV04
+
+        _validate_ome(HCSAttrsV04, {k: v for k, v in attrs.items() if k == "plate"}, f"the plate {root.path!r}")
+
+
+def _validate_well_attrs(well: zarr.Group) -> None:
+    attrs = _attrs(well)
+    ome = attrs.get("ome")
+    if isinstance(ome, Mapping):
+        from ome_zarr_models.v05.well import WellAttrs as WellAttrsV05
+
+        _validate_ome(WellAttrsV05, ome, f"the well {well.path!r}")
+    else:
+        from ome_zarr_models.v04.well import WellAttrs as WellAttrsV04
+
+        _validate_ome(WellAttrsV04, {k: v for k, v in attrs.items() if k == "well"}, f"the well {well.path!r}")
+
+
+def _open_root(target: str | Path | zarr.abc.store.Store | zarr.Group, overwrite: bool) -> tuple[zarr.Group, bool]:
+    """Open (create) the root group of a plate or screen; returns the group and whether it is in a local directory."""
     from spatialdata._core.spatialdata import _open_or_create_root_group
 
     if isinstance(target, zarr.storage.LocalStore):
@@ -680,6 +750,105 @@ def _open_plate_root(
     return root, _get_local_store_root(root.store) is not None
 
 
+def _open_for_reading(store: str | Path | zarr.abc.store.Store | zarr.Group) -> zarr.Group:
+    return store if isinstance(store, zarr.Group) else zarr.open_group(_resolve_zarr_store(store), mode="r")
+
+
+def _parse_write_formats(
+    sdata_formats: SpatialDataFormatType | list[SpatialDataFormatType] | None,
+    raster_compressor: dict[Literal["lz4", "zstd"], int] | None,
+) -> dict[str, SpatialDataFormatType]:
+    from spatialdata._io._utils import _validate_compressor_args
+    from spatialdata._io.format import _parse_formats
+
+    _validate_compressor_args(raster_compressor)
+    parsed = _parse_formats(sdata_formats)
+    if parsed["SpatialData"].zarr_format != 3:
+        raise ValueError("HCS plates are written with OME-NGFF 0.5 (Zarr v3); please use a Zarr v3 container format.")
+    return parsed
+
+
+def _consolidate(root: zarr.Group, consolidate_metadata: bool) -> None:
+    if consolidate_metadata and _supports_consolidated_metadata(root.store):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=zarr.errors.ZarrUserWarning)
+            zarr.consolidate_metadata(root.store, path=root.path or None)
+
+
+def _plate_metadata(plate: SpatialDataPlate) -> dict[str, Any]:
+    """OME-NGFF 0.5 plate metadata, validated with ``ome-zarr-models``."""
+    from ome_zarr_models.v05.hcs import HCSAttrs
+
+    wells = []
+    for well_key in plate.well_keys:
+        row, column = well_key.split("/")
+        wells.append({"path": well_key, "rowIndex": plate.rows.index(row), "columnIndex": plate.columns.index(column)})
+    field_count = max((len(f) for f in plate.wells.values()), default=0)
+    plate_meta: dict[str, Any] = {
+        "name": plate.name,
+        "rows": [{"name": r} for r in plate.rows],
+        "columns": [{"name": c} for c in plate.columns],
+        "wells": wells,
+        "field_count": field_count or None,
+        "acquisitions": plate.acquisitions or None,
+        "version": OME_VERSION,
+    }
+    validated = HCSAttrs.model_validate({"version": OME_VERSION, "plate": plate_meta})
+    return validated.model_dump(exclude_none=True, mode="json")
+
+
+def _write_plate_to_group(
+    plate: SpatialDataPlate,
+    root: zarr.Group,
+    parsed: dict[str, SpatialDataFormatType],
+    coordinate_system: str,
+    space_unit: str | None,
+    primary_image: str | None,
+    shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None,
+    raster_compressor: dict[Literal["lz4", "zstd"], int] | None,
+    convert_table_strings_to_categoricals: bool,
+) -> None:
+    from ome_zarr_models.v05.well import WellAttrs
+
+    from spatialdata import __version__
+
+    root.attrs.put(
+        {
+            **plate.attrs,
+            "ome": _plate_metadata(plate),
+            PLATE_ATTRS_KEY: {"version": PLATE_FORMAT_VERSION, "spatialdata_software_version": __version__},
+        }
+    )
+    for well_key, fields in plate.wells.items():
+        row, column = well_key.split("/")
+        well_group = root.require_group(row).require_group(column)
+        images_meta = []
+        for field_name in fields:
+            image_meta: dict[str, Any] = {"path": field_name}
+            acquisition = plate.field_acquisitions.get(f"{well_key}/{field_name}")
+            if acquisition is not None:
+                image_meta["acquisition"] = acquisition
+            images_meta.append(image_meta)
+        well_attrs = WellAttrs.model_validate(
+            {"version": OME_VERSION, "well": {"images": images_meta, "version": OME_VERSION}}
+        )
+        well_group.attrs.put({"ome": well_attrs.model_dump(exclude_none=True, mode="json")})
+        for field_name, sdata in fields.items():
+            write_field(
+                sdata,
+                well_group.create_group(field_name),
+                primary_image=primary_image,
+                coordinate_system=coordinate_system,
+                space_unit=space_unit,
+                parsed_formats=parsed,
+                shapes_geometry_encoding=shapes_geometry_encoding,
+                raster_compressor=raster_compressor,
+                convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+            )
+    if len(plate.tables):
+        _write_tables(plate.tables, root, (), convert_table_strings_to_categoricals)
+
+
 def write_plate(
     plate: SpatialDataPlate,
     target: str | Path | zarr.abc.store.Store | zarr.Group,
@@ -693,78 +862,25 @@ def write_plate(
     raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
     convert_table_strings_to_categoricals: bool = False,
 ) -> None:
-    """Write a plate; see :meth:`spatialdata.SpatialDataPlate.write`."""
-    from spatialdata import __version__
-    from spatialdata._io._utils import _validate_compressor_args
-    from spatialdata._io.format import _parse_formats, resolve_formats_for_store
+    """Write a plate; see :meth:`spatialdata.hcs.SpatialDataPlate.write`."""
+    from spatialdata._io.format import resolve_formats_for_store
 
-    _validate_compressor_args(raster_compressor)
-    parsed = _parse_formats(sdata_formats)
-    if parsed["SpatialData"].zarr_format != 3:
-        raise ValueError("HCS plates are written with OME-NGFF 0.5 (Zarr v3); please use a Zarr v3 container format.")
-    root, is_local = _open_plate_root(target, overwrite=overwrite)
+    parsed = _parse_write_formats(sdata_formats, raster_compressor)
+    root, is_local = _open_root(target, overwrite=overwrite)
     if not is_local:
         parsed = resolve_formats_for_store(parsed, sdata_formats)
-
-    # plate metadata
-    rows = plate.rows
-    columns = plate.columns
-    wells = []
-    for well_key in plate.well_keys:
-        row, column = well_key.split("/")
-        wells.append({"path": well_key, "rowIndex": rows.index(row), "columnIndex": columns.index(column)})
-    plate_meta: dict[str, Any] = {
-        "name": plate.name,
-        "rows": [{"name": r} for r in rows],
-        "columns": [{"name": c} for c in columns],
-        "wells": wells,
-        "version": OME_VERSION,
-    }
-    if plate.acquisitions:
-        plate_meta["acquisitions"] = plate.acquisitions
-    field_count = max((len(f) for f in plate.wells.values()), default=0)
-    if field_count:
-        plate_meta["field_count"] = field_count
-    plate_attrs = {
-        "ome": {"version": OME_VERSION, "plate": plate_meta},
-        PLATE_ATTRS_KEY: {"version": PLATE_FORMAT_VERSION, "spatialdata_software_version": __version__},
-        **plate.attrs,
-    }
-    root.attrs.put(plate_attrs)
-
-    for well_key, fields in plate.wells.items():
-        row, column = well_key.split("/")
-        well_group = root.require_group(row).require_group(column)
-        images_meta = []
-        for field_name in fields:
-            image_meta: dict[str, Any] = {"path": field_name}
-            acquisition = plate.field_acquisitions.get(f"{well_key}/{field_name}")
-            if acquisition is not None:
-                image_meta["acquisition"] = acquisition
-            images_meta.append(image_meta)
-        well_group.attrs.put({"ome": {"version": OME_VERSION, "well": {"images": images_meta, "version": OME_VERSION}}})
-        for field_name, sdata in fields.items():
-            field_group = well_group.create_group(field_name)
-            write_field(
-                sdata,
-                field_group,
-                primary_image=primary_image,
-                coordinate_system=coordinate_system,
-                space_unit=space_unit,
-                parsed_formats=parsed,
-                shapes_geometry_encoding=shapes_geometry_encoding,
-                raster_compressor=raster_compressor,
-                convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
-            )
-
-    if len(plate.tables):
-        _write_tables(plate.tables, root, (), convert_table_strings_to_categoricals)
-
-    store = root.store
-    if consolidate_metadata and _supports_consolidated_metadata(store):
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=zarr.errors.ZarrUserWarning)
-            zarr.consolidate_metadata(store, path=root.path or None)
+    _write_plate_to_group(
+        plate,
+        root,
+        parsed,
+        coordinate_system=coordinate_system,
+        space_unit=space_unit,
+        primary_image=primary_image,
+        shapes_geometry_encoding=shapes_geometry_encoding,
+        raster_compressor=raster_compressor,
+        convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+    )
+    _consolidate(root, consolidate_metadata)
 
 
 def read_plate(
@@ -775,6 +891,8 @@ def read_plate(
     primary_image_name: str = "image",
 ) -> SpatialDataPlate:
     """Read an OME-NGFF HCS plate, written by SpatialData or by other tools such as Fractal/ngio.
+
+    The plate and well metadata are validated with ``ome-zarr-models``; invalid metadata only raises a warning.
 
     Parameters
     ----------
@@ -795,28 +913,28 @@ def read_plate(
     """
     from spatialdata._core.hcs import SpatialDataPlate
 
-    root = store if isinstance(store, zarr.Group) else zarr.open_group(_resolve_zarr_store(store), mode="r")
-    ome = _ome_attrs(root)
-    plate_meta = ome.get("plate")
-    if not isinstance(plate_meta, Mapping):
-        raise ValueError("The zarr group does not hold an OME-NGFF HCS plate (missing 'plate' metadata).")
+    root = _open_for_reading(store)
+    if not is_plate_group(root):
+        raise ValueError(f"The zarr group {root.path!r} does not hold an OME-NGFF HCS plate (no 'plate' metadata).")
+    _validate_plate_attrs(root)
+    plate_meta = _ome_attrs(root)["plate"]
+    assert isinstance(plate_meta, Mapping)
 
     well_filter = None if wells is None else {w.strip("/") for w in wells}
     field_filter = None if fields is None else {f.strip("/") for f in fields}
-    rows = [str(r["name"]) for r in plate_meta.get("rows", [])]
-    columns = [str(c["name"]) for c in plate_meta.get("columns", [])]
-
     plate_fields: dict[str, SpatialData] = {}
     field_acquisitions: dict[str, Any] = {}
     for well in plate_meta.get("wells", []):
         well_key = str(well["path"]).strip("/")
         if well_filter is not None and well_key not in well_filter:
             continue
+        if field_filter is not None and not any(f.startswith(f"{well_key}/") for f in field_filter):
+            continue
         if well_key not in root:
             logger.warning(f"Well {well_key!r} is listed in the plate metadata but is not present; skipping it.")
             continue
-        well_group = root[well_key]
-        assert isinstance(well_group, zarr.Group)
+        well_group = _get_group(root, well_key)
+        _validate_well_attrs(well_group)
         well_meta = _ome_attrs(well_group).get("well", {})
         assert isinstance(well_meta, Mapping)
         for image in well_meta.get("images", []):
@@ -824,22 +942,233 @@ def read_plate(
             key = f"{well_key}/{field_name}"
             if field_filter is not None and key not in field_filter:
                 continue
-            field_group = well_group[field_name]
-            assert isinstance(field_group, zarr.Group)
-            plate_fields[key] = read_field(field_group, selection=selection, primary_image_name=primary_image_name)
-            if "acquisition" in image:
+            plate_fields[key] = read_field(
+                _get_group(well_group, field_name), selection=selection, primary_image_name=primary_image_name
+            )
+            if image.get("acquisition") is not None:
                 field_acquisitions[key] = image["acquisition"]
 
     tables = _read_tables(root, ()) if selection is None or "tables" in set(selection) else {}
-    root_attrs = root.attrs.asdict()
+    root_attrs = _attrs(root)
     attrs = {k: v for k, v in root_attrs.items() if k not in ("ome", PLATE_ATTRS_KEY, "plate", "multiscales")}
     return SpatialDataPlate(
         fields=plate_fields,
         name=plate_meta.get("name"),
-        rows=rows,
-        columns=columns,
+        rows=[str(r["name"]) for r in plate_meta.get("rows", [])],
+        columns=[str(c["name"]) for c in plate_meta.get("columns", [])],
         acquisitions=list(plate_meta.get("acquisitions", [])) or None,
         field_acquisitions=field_acquisitions,
         tables=tables,
         attrs=attrs,
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# screens (collections of plates)
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _screen_attrs(attrs: Mapping[str, Any], plate_names: list[str]) -> dict[str, Any]:
+    from spatialdata import __version__
+
+    return {
+        **attrs,
+        SCREEN_ATTRS_KEY: {
+            "version": PLATE_FORMAT_VERSION,
+            "plates": plate_names,
+            "spatialdata_software_version": __version__,
+        },
+    }
+
+
+def write_screen(
+    screen: SpatialDataScreen,
+    target: str | Path | zarr.abc.store.Store | zarr.Group,
+    overwrite: bool = False,
+    consolidate_metadata: bool = True,
+    coordinate_system: str = "global",
+    space_unit: str | None = "micrometer",
+    primary_image: str | None = None,
+    sdata_formats: SpatialDataFormatType | list[SpatialDataFormatType] | None = None,
+    shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
+    raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
+    convert_table_strings_to_categoricals: bool = False,
+) -> None:
+    """Write a screen; see :meth:`spatialdata.hcs.SpatialDataScreen.write`."""
+    from spatialdata._io.format import resolve_formats_for_store
+
+    parsed = _parse_write_formats(sdata_formats, raster_compressor)
+    root, is_local = _open_root(target, overwrite=overwrite)
+    if not is_local:
+        parsed = resolve_formats_for_store(parsed, sdata_formats)
+    root.attrs.put(_screen_attrs(screen.attrs, screen.plate_names))
+    for name in screen.plate_names:
+        _write_plate_to_group(
+            screen[name],
+            root.create_group(name),
+            parsed,
+            coordinate_system=coordinate_system,
+            space_unit=space_unit,
+            primary_image=primary_image,
+            shapes_geometry_encoding=shapes_geometry_encoding,
+            raster_compressor=raster_compressor,
+            convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+        )
+    if len(screen.tables):
+        _write_tables(screen.tables, root, (), convert_table_strings_to_categoricals)
+    _consolidate(root, consolidate_metadata)
+
+
+def append_plate(
+    target: str | Path | zarr.abc.store.Store | zarr.Group,
+    name: str,
+    plate: SpatialDataPlate,
+    overwrite: bool = False,
+    consolidate_metadata: bool = True,
+    coordinate_system: str = "global",
+    space_unit: str | None = "micrometer",
+    primary_image: str | None = None,
+    sdata_formats: SpatialDataFormatType | list[SpatialDataFormatType] | None = None,
+    shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
+    raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
+    convert_table_strings_to_categoricals: bool = False,
+) -> None:
+    """Add a plate to a screen on disk (creating the screen if the target is empty), without rewriting other plates.
+
+    Combined with Icechunk, each new plate can be added in its own commit, e.g. as plates are acquired.
+
+    Parameters
+    ----------
+    target
+        Path, zarr store (e.g. the store of a writable Icechunk session) or zarr group of the screen.
+    name
+        Name of the plate in the screen (a valid zarr group name, e.g. ``"plate_001"``).
+    plate
+        The plate.
+    overwrite
+        Whether to replace a plate with the same name.
+    consolidate_metadata
+        Whether to consolidate the zarr metadata (only for stores supporting it).
+    coordinate_system
+        See :meth:`spatialdata.hcs.SpatialDataPlate.write`.
+    space_unit
+        See :meth:`spatialdata.hcs.SpatialDataPlate.write`.
+    primary_image
+        See :meth:`spatialdata.hcs.SpatialDataPlate.write`.
+    sdata_formats
+        See :meth:`spatialdata.SpatialData.write`.
+    shapes_geometry_encoding
+        See :meth:`spatialdata.SpatialData.write`.
+    raster_compressor
+        See :meth:`spatialdata.SpatialData.write`.
+    convert_table_strings_to_categoricals
+        See :meth:`spatialdata.SpatialData.write`.
+    """
+    from spatialdata._core.hcs import _validate_plate_name
+    from spatialdata._io.format import resolve_formats_for_store
+
+    _validate_plate_name(name)
+    parsed = _parse_write_formats(sdata_formats, raster_compressor)
+    if isinstance(target, zarr.Group):
+        root = target
+    else:
+        store = _resolve_zarr_store(Path(target.root) if isinstance(target, zarr.storage.LocalStore) else target)
+        root = zarr.open_group(store, mode="a", zarr_format=3, use_consolidated=False)
+    if _get_local_store_root(root.store) is None:
+        parsed = resolve_formats_for_store(parsed, sdata_formats)
+    if not is_screen_group(root):
+        if len(list(root.keys())) or is_plate_group(root):
+            raise ValueError(f"The zarr group {root.path!r} is not empty and is not a screen.")
+        root.attrs.put(_screen_attrs({}, []))
+    screen_meta = dict(_attrs(root)[SCREEN_ATTRS_KEY])
+    plate_names = [str(n) for n in screen_meta.get("plates", [])]
+    if name in root:
+        if not overwrite:
+            raise ValueError(f"The screen already has a plate {name!r}. Use `overwrite=True` to replace it.")
+        del root[name]
+    _write_plate_to_group(
+        plate,
+        root.create_group(name),
+        parsed,
+        coordinate_system=coordinate_system,
+        space_unit=space_unit,
+        primary_image=primary_image,
+        shapes_geometry_encoding=shapes_geometry_encoding,
+        raster_compressor=raster_compressor,
+        convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+    )
+    if name not in plate_names:
+        plate_names.append(name)
+    root = _fresh(root)
+    attrs = {k: v for k, v in _attrs(root).items() if k != SCREEN_ATTRS_KEY}
+    root.attrs.put(_screen_attrs(attrs, plate_names))
+    _consolidate(root, consolidate_metadata)
+
+
+def _discover_plates(root: zarr.Group) -> list[str]:
+    """The plates of a screen: those listed in its metadata, then any other child group holding a plate."""
+    listed = _attrs(root).get(SCREEN_ATTRS_KEY, {}).get("plates", [])
+    names = [str(n) for n in listed if str(n) in root]
+    for name in sorted(_child_groups(root)):
+        if name not in names and name != "tables" and is_plate_group(_get_group(root, name)):
+            names.append(name)
+    return names
+
+
+def read_screen(
+    store: str | Path | zarr.abc.store.Store | zarr.Group,
+    plates: Iterable[str] | None = None,
+    wells: Iterable[str] | None = None,
+    fields: Iterable[str] | None = None,
+    selection: Iterable[str] | None = None,
+    primary_image_name: str = "image",
+) -> SpatialDataScreen:
+    """Read a screen: a zarr group whose child groups are OME-NGFF HCS plates (e.g. written by SpatialData or Fractal).
+
+    The plates are read lazily: each plate is only read when it is first accessed (``screen["plate_001"]``).
+
+    Parameters
+    ----------
+    store
+        Path, URL, zarr store (e.g. the store of an Icechunk session) or zarr group of the screen.
+    plates
+        Plates to include. Default: all the plates.
+    wells
+        Wells to read in each plate; see :func:`spatialdata.hcs.read_plate`.
+    fields
+        Fields to read in each plate; see :func:`spatialdata.hcs.read_plate`.
+    selection
+        Element types to read in each field; see :func:`spatialdata.hcs.read_plate`.
+    primary_image_name
+        See :func:`spatialdata.hcs.read_plate`.
+
+    Returns
+    -------
+    The screen.
+    """
+    from spatialdata._core.hcs import SpatialDataScreen
+
+    root = _open_for_reading(store)
+    names = _discover_plates(root)
+    if plates is not None:
+        wanted = list(plates)
+        missing = [p for p in wanted if p not in names]
+        if missing:
+            raise KeyError(f"The screen has no plates {missing}; available plates: {names}.")
+        names = [n for n in names if n in wanted]
+    wells = None if wells is None else list(wells)
+    fields = None if fields is None else list(fields)
+    selection = None if selection is None else list(selection)
+
+    def loader(name: str) -> Callable[[], SpatialDataPlate]:
+        return lambda: read_plate(
+            _get_group(root, name),
+            wells=wells,
+            fields=fields,
+            selection=selection,
+            primary_image_name=primary_image_name,
+        )
+
+    tables = _read_tables(root, ()) if selection is None or "tables" in selection else {}
+    attrs = {k: v for k, v in _attrs(root).items() if k != SCREEN_ATTRS_KEY}
+    return SpatialDataScreen({name: loader(name) for name in names}, tables=tables, attrs=attrs)

@@ -189,6 +189,14 @@ def read_zarr(
     else:
         resolved_store = _resolve_zarr_store(store)
         root_group = zarr.open_group(resolved_store, mode="r")
+    from spatialdata._io.io_hcs import is_plate_group, is_screen_group
+
+    if is_plate_group(root_group) or is_screen_group(root_group):
+        kind, reader = ("plate", "read_plate") if is_plate_group(root_group) else ("screen", "read_screen")
+        raise ValueError(
+            f"The zarr store holds an HCS {kind}, not a SpatialData object: read it with `spatialdata.hcs.{reader}()` "
+            "(use `.to_spatialdata()` on the result to get a single SpatialData object)."
+        )
     # the following is the SpatialDataContainerFormat version
     if "spatialdata_attrs" not in root_group.metadata.attributes:
         # backward compatibility for pre-versioned SpatialData zarr stores
