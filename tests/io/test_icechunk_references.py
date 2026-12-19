@@ -8,9 +8,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zarr
+from xarray import DataArray, DataTree
 
 from spatialdata import SpatialData, read_zarr
-from spatialdata.hcs import SpatialDataPlate, read_plate, read_screen, register_plate
+from spatialdata._utils import get_pyramid_levels
+from spatialdata.hcs import SpatialDataPlate, SpatialDataScreen, append_plate, read_plate, read_screen, register_plate
 from spatialdata.icechunk import (
     create_repository,
     open_repository,
@@ -265,7 +267,141 @@ def test_register_plate_from_s3(fractal_plates: Path) -> None:
         session.commit("register")
         assert report.virtual_chunks > 0
 
+        # a plate read from S3 and written to the repository: its images and labels are referenced
+        plate = read_plate(
+            zarr.storage.FsspecStore.from_url(
+                "s3://plates/plate_0.4.zarr", storage_options=storage_options, read_only=True
+            )
+        )
+        session = open_repository(storage, credentials=credentials).writable_session("main")
+        append_plate(session.store, "p2", plate)
+        assert _virtual_locations(session) == {
+            loc for loc in _virtual_locations(session) if loc.startswith("s3://plates/plate_0.4.zarr/")
+        }
+        assert len(_virtual_locations(session)) == report.virtual_chunks
+        session.commit("write")
+
         screen = read_screen(open_repository(storage, credentials=credentials).readonly_session("main").store)
-        assert_plates_have_identical_fields(fractal_plates / "plate_0.4.zarr", screen["p1"])
+        for name in ("p1", "p2"):
+            assert_plates_have_identical_fields(fractal_plates / "plate_0.4.zarr", screen[name])
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# writing plates read from Zarr: the unchanged images and labels are referenced
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _virtual_locations(session: icechunk.Session) -> set[str]:
+    return set(session.all_virtual_chunk_locations())
+
+
+def _levels(element: DataArray | DataTree) -> list[np.ndarray]:
+    data = [element.data] if isinstance(element, DataArray) else get_pyramid_levels(element, attr="data")
+    return [np.asarray(d.compute()) for d in data]
+
+
+def assert_rasters_are_equal(plate: SpatialDataPlate, other: SpatialDataPlate) -> None:
+    assert set(plate.fields) == set(other.fields)
+    for key, field in plate.fields.items():
+        for element_type in ("images", "labels"):
+            elements = getattr(field, element_type)
+            other_elements = getattr(other.fields[key], element_type)
+            assert set(elements) == set(other_elements)
+            for name, element in elements.items():
+                levels, other_levels = _levels(element), _levels(other_elements[name])
+                assert len(levels) == len(other_levels)
+                for level, other_level in zip(levels, other_levels, strict=True):
+                    np.testing.assert_array_equal(level, other_level)
+
+
+@pytest.mark.parametrize("version", ["0.4", "0.5"])
+def test_write_plate_references_unchanged_rasters(fractal_plates: Path, tmp_path: Path, version: str) -> None:
+    source = fractal_plates / f"plate_{version}.zarr"
+    plate = read_plate(source)
+    field_key = next(iter(plate.fields))
+    field = plate.fields[field_key]
+    # a modified image and a labels element with a scale level less: copied (respectively, partially referenced)
+    image = field.images["image"]
+    assert isinstance(image, DataTree)
+    field.images["image"] = image.map_over_datasets(lambda ds: ds + 1)
+    labels = field.labels["nuclei"]
+    assert isinstance(labels, DataTree)
+    field.labels["nuclei"] = DataTree.from_dict({k: labels[k] for k in list(labels.children)[:-1]})
+
+    storage, repo = _repository(tmp_path, "repo", [fractal_plates])
+    session = repo.writable_session("main")
+    plate.write(session.store)
+    locations = _virtual_locations(session)
+    session.commit("plate")
+
+    assert locations and all(loc.startswith(source.absolute().as_uri()) for loc in locations)
+    modified_image = f"{source.absolute().as_uri()}/{field_key}/0/"
+    assert not any(loc.startswith(modified_image) for loc in locations)
+    written = read_plate(open_repository(storage).readonly_session("main").store)
+    assert_rasters_are_equal(plate, written)
+    # the written plate is a valid OME-NGFF 0.5 plate
+    from ome_zarr_models import open_ome_zarr
+    from ome_zarr_models.v05.hcs import HCS
+
+    assert isinstance(open_ome_zarr(zarr.open_group(repo.readonly_session("main").store, mode="r")), HCS)
+
+
+def test_write_plate_without_modifications_stores_no_chunks(fractal_plates: Path, tmp_path: Path) -> None:
+    plate = read_plate(fractal_plates / "plate_0.5.zarr")
+    storage, repo = _repository(tmp_path, "repo", [fractal_plates])
+    session = repo.writable_session("main")
+    plate.write(session.store)
+    session.commit("plate")
+    # the images and labels are only referenced; the tables are small enough to be stored inline in the manifests
+    assert not (tmp_path / "repo" / "chunks").exists() or not any((tmp_path / "repo" / "chunks").iterdir())
+    assert_rasters_are_equal(plate, read_plate(open_repository(storage).readonly_session("main").store))
+
+
+def test_write_plate_copies_when_referencing_is_not_possible(fractal_plates: Path, tmp_path: Path) -> None:
+    plate = read_plate(fractal_plates / "plate_0.5.zarr")
+    # the repository is not allowed to reference the location of the plate
+    repo = icechunk.Repository.create(icechunk.local_filesystem_storage(str(tmp_path / "repo")))
+    session = repo.writable_session("main")
+    plate.write(session.store)
+    assert not _virtual_locations(session)
+    session.commit("plate")
+    assert_rasters_are_equal(plate, read_plate(repo.readonly_session("main").store))
+
+    # referencing is disabled
+    _, repo = _repository(tmp_path, "repo_2", [fractal_plates])
+    session = repo.writable_session("main")
+    plate.write(session.store, reference=False)
+    assert not _virtual_locations(session)
+
+    # an in-memory plate (not read from Zarr) and a plate written to a directory
+    in_memory = SpatialDataPlate(fields={k: SpatialData(images=dict(f.images)) for k, f in plate.fields.items()})
+    for field in in_memory.fields.values():
+        field.images["image"] = field.images["image"].map_over_datasets(lambda ds: ds.compute().chunk())
+    session = repo.writable_session("main")
+    in_memory.write(session.store)
+    assert not _virtual_locations(session)
+    plate.write(tmp_path / "plate.zarr")
+    assert_rasters_are_equal(plate, read_plate(tmp_path / "plate.zarr"))
+
+
+def test_write_screen_references_plates_in_several_locations(fractal_plates: Path, tmp_path: Path) -> None:
+    screen = SpatialDataScreen.from_plate_stores(
+        {"p4": fractal_plates / "plate_0.4.zarr", "p5": fractal_plates / "plate_0.5.zarr"}
+    )
+    storage, repo = _repository(tmp_path, "repo", [fractal_plates])
+    session = repo.writable_session("main")
+    screen.write(session.store)
+    locations = _virtual_locations(session)
+    session.commit("screen")
+    for version in ("0.4", "0.5"):
+        assert any(loc.startswith((fractal_plates / f"plate_{version}.zarr").absolute().as_uri()) for loc in locations)
+
+    session = repo.writable_session("main")
+    append_plate(session.store, "p5_again", read_plate(fractal_plates / "plate_0.5.zarr"))
+    session.commit("append")
+    written = read_screen(open_repository(storage).readonly_session("main").store)
+    assert written.plate_names == ["p4", "p5", "p5_again"]
+    for name, version in (("p4", "0.4"), ("p5", "0.5"), ("p5_again", "0.5")):
+        assert_rasters_are_equal(read_plate(fractal_plates / f"plate_{version}.zarr"), written[name])

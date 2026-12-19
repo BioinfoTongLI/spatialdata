@@ -391,6 +391,76 @@ def _copy_array(source_root: zarr.abc.store.Store, rel: str, store: Any, dest: s
     )
 
 
+def _reference_chunks(
+    store: icechunk.IcechunkStore,
+    dest: str,
+    fs: Any,
+    array_root: str,
+    files: Mapping[str, Mapping[str, Any]],
+    zarr_format: int,
+    meta: Mapping[str, Any],
+    checksum: bool,
+    report: ReferenceReport,
+) -> list[str]:
+    """Reference the chunk files of a source array from the array `dest` of the store (whose metadata is written).
+
+    Parameters
+    ----------
+    store
+        The store of a writable Icechunk session.
+    dest
+        Path of the array in the store.
+    fs
+        The ``fsspec`` filesystem of the source.
+    array_root
+        Path of the source array in `fs`.
+    files
+        The files of the source array (keys relative to `array_root`) with their ``fsspec`` information.
+    zarr_format
+        The Zarr format of the source array.
+    meta
+        The metadata of the source array (``zarr.json`` or ``.zarray``).
+    checksum
+        Whether to store the last-modified time of each referenced object.
+    report
+        Updated with the referenced chunks.
+
+    Returns
+    -------
+    The files (relative to `array_root`) that are not chunks of the array.
+    """
+    import icechunk
+
+    encoding = meta.get("chunk_key_encoding", {}) if zarr_format == 3 else {"sep": meta.get("dimension_separator", ".")}
+    specs = []
+    not_chunks = []
+    for key, info in files.items():
+        index = _chunk_index(key, encoding, len(meta["shape"]), zarr_format)
+        if index is None:
+            not_chunks.append(key)
+            continue
+        size = int(info["size"])
+        specs.append(
+            icechunk.VirtualChunkSpec(
+                index=[int(i) for i in index],
+                location=fs.unstrip_protocol(f"{array_root}/{key}"),
+                offset=0,
+                length=size,
+                last_updated_at_checksum=_last_modified(info) if checksum else None,
+            )
+        )
+        report.virtual_bytes += size
+    if specs:
+        failed = store.set_virtual_refs(f"/{dest}", specs)
+        if failed:
+            raise ValueError(
+                f"{len(failed)} chunks of {fs.unstrip_protocol(array_root)!r} could not be referenced: the repository "
+                "is not allowed to reference this location (see `spatialdata.icechunk.create_repository`)."
+            )
+    report.virtual_chunks += len(specs)
+    return not_chunks
+
+
 def reference_zarr(
     source: str | Path,
     store: icechunk.IcechunkStore,
@@ -488,8 +558,9 @@ def reference_zarr(
         arrays[rel] = (zarr_format, meta)
 
     # chunks: assign each file to the deepest node containing it
+    chunk_files: dict[str, dict[str, Mapping[str, Any]]] = {}
     for rel, info in files.items():
-        directory, _, name = rel.rpartition("/")
+        name = rel.rpartition("/")[2]
         if name in _V2_METADATA or name in _V3_METADATA:
             continue
         owner = next((n for n in _ancestors(rel) if n in nodes), None)
@@ -497,25 +568,14 @@ def reference_zarr(
             if owner is None or nodes[owner][1]["node_type"] != "array":
                 report.skipped_files.append(rel)
             continue
+        chunk_files.setdefault(owner, {})[rel[len(owner) :].lstrip("/") if owner else rel] = info
+    for owner, owned in chunk_files.items():
         zarr_format, meta = arrays[owner]
-        key = rel[len(owner) :].lstrip("/") if owner else rel
-        encoding = (
-            meta.get("chunk_key_encoding", {}) if zarr_format == 3 else {"sep": meta.get("dimension_separator", ".")}
+        array_root = f"{root}/{owner}" if owner else root
+        not_chunks = _reference_chunks(
+            store, _join(path, owner), fs, array_root, owned, zarr_format, meta, checksum, report
         )
-        index = _chunk_index(key, encoding, len(meta["shape"]), zarr_format)
-        if index is None:
-            report.skipped_files.append(rel)
-            continue
-        chunk_key = _join(path, owner, "c", *index) if index else _join(path, owner, "c")
-        store.set_virtual_ref(
-            chunk_key,
-            fs.unstrip_protocol(f"{root}/{rel}"),
-            offset=0,
-            length=int(info["size"]),
-            checksum=_last_modified(info) if checksum else None,
-        )
-        report.virtual_chunks += 1
-        report.virtual_bytes += int(info["size"])
+        report.skipped_files.extend(_join(owner, key) for key in not_chunks)
     if report.skipped_files:
         logger.info(f"{len(report.skipped_files)} files of {source!r} are not part of the Zarr hierarchy; skipped.")
     return report
@@ -617,3 +677,171 @@ def reference_spatialdata(
         report.converted_elements.append(element_path)
         report.skipped_files = [f for f in report.skipped_files if not f.startswith(f"{element_path}/")]
     return report
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# writing images and labels read from Zarr
+# ---------------------------------------------------------------------------------------------------------------------
+
+# the keys of the Zarr v3 metadata of an array that describe how its chunks are encoded
+_ENCODING_KEYS = ("data_type", "chunk_grid", "fill_value", "codecs", "storage_transformers")
+
+
+@dataclass
+class _ArraySource:
+    """A Zarr array whose chunks can be referenced, and how they are encoded."""
+
+    fs: Any
+    root: str
+    zarr_format: int
+    meta: dict[str, Any]
+    encoding: dict[str, Any]
+
+
+def _source_zarr_array(data: Any) -> zarr.Array[Any] | None:
+    """The Zarr array a dask array reads, if the dask array is exactly that array (read, but not modified)."""
+    import dask.array as da
+
+    if not isinstance(data, da.Array) or not data.name.startswith("from-zarr-"):
+        return None
+    layers = getattr(data.__dask_graph__(), "layers", None)
+    original_key = f"original-{data.name}"
+    if layers is None or set(layers) != {data.name, original_key}:
+        return None
+    original = dict(layers[original_key]).get(original_key)
+    if not isinstance(original, zarr.Array) or original.shape != data.shape or original.dtype != data.dtype:
+        return None
+    return original
+
+
+def _zarr_array_location(array: zarr.Array[Any]) -> tuple[Any, str] | None:
+    """The ``fsspec`` filesystem and path of a Zarr array stored in files or objects (None for other stores)."""
+    import fsspec
+    from zarr.storage import FsspecStore, LocalStore
+
+    store = array.store
+    if isinstance(store, LocalStore):
+        url = (Path(store.root) / array.path).absolute().as_uri()
+        fs, path = fsspec.core.url_to_fs(url)
+        return fs, str(path)
+    if isinstance(store, FsspecStore):
+        # zarr wraps synchronous filesystems; asynchronous ones are listed through a synchronous instance
+        fs = getattr(store.fs, "sync_fs", store.fs)
+        options = {k: v for k, v in fs.storage_options.items() if k not in ("asynchronous", "loop")}
+        fs, path = fsspec.core.url_to_fs(fs.unstrip_protocol(_join(store.path, array.path)), **options)
+        return fs, str(path)
+    return None
+
+
+class RasterReferencer:
+    """Write images and labels that are unchanged since they were read from Zarr as references to the read data.
+
+    Used when writing to an Icechunk store: each scale level of an image or labels element that is exactly a Zarr array
+    stored in a location the repository may reference (see :func:`create_repository`) is written as a placeholder that
+    Zarr does not store (all chunks equal to the fill value), whose metadata is then given the encoding of the source
+    array and whose chunks are referenced. The other scale levels are written (copied) as usual.
+    """
+
+    def __init__(self, store: icechunk.IcechunkStore, checksum: bool = True) -> None:
+        containers = store.session.config.virtual_chunk_containers or {}
+        self.store = store
+        self.prefixes = [c.url_prefix for c in containers.values()]
+        self.checksum = checksum
+        self.report = ReferenceReport()
+
+    @classmethod
+    def for_store(cls, store: zarr.abc.store.Store, checksum: bool = True) -> RasterReferencer | None:
+        """A referencer for an Icechunk store, or None for other stores (whose data is always copied)."""
+        try:
+            import icechunk
+        except ImportError:
+            return None
+        if not isinstance(store, icechunk.IcechunkStore) or store.read_only:
+            return None
+        return cls(store, checksum=checksum)
+
+    def _source(self, data: Any) -> _ArraySource | None:
+        array = _source_zarr_array(data)
+        location = None if array is None else _zarr_array_location(array)
+        if location is None:
+            return None
+        fs, root = location
+        root = root.rstrip("/")
+        if not any(fs.unstrip_protocol(root).startswith(p) for p in self.prefixes):
+            return None
+        if fs.exists(f"{root}/zarr.json"):
+            meta = json.loads(fs.cat_file(f"{root}/zarr.json"))
+            encoding = {k: meta[k] for k in _ENCODING_KEYS if k in meta}
+            return _ArraySource(fs=fs, root=root, zarr_format=3, meta=meta, encoding=encoding)
+        meta = json.loads(fs.cat_file(f"{root}/.zarray"))
+        converted = _v2_array_to_v3(meta, {})
+        if converted is None:
+            return None
+        encoding = {k: converted[k] for k in _ENCODING_KEYS if k in converted}
+        return _ArraySource(fs=fs, root=root, zarr_format=2, meta=meta, encoding=encoding)
+
+    def detach(self, levels: list[Any]) -> tuple[list[Any], list[_ArraySource | None]]:
+        """Replace the scale levels (dask arrays) that can be referenced by placeholders.
+
+        Parameters
+        ----------
+        levels
+            The data of the scale levels of an image or labels element.
+
+        Returns
+        -------
+        The data to write, and for each scale level the source array to reference (None if the level is copied).
+        """
+        import dask.array as da
+
+        sources = [self._source(data) for data in levels]
+        placeholders = [
+            data if source is None else da.zeros(data.shape, dtype=data.dtype, chunks=data.chunks)
+            for data, source in zip(levels, sources, strict=True)
+        ]
+        return placeholders, sources
+
+    def attach(self, group: zarr.Group, sources: list[_ArraySource | None]) -> None:
+        """Turn the written placeholders of an image or labels element into references to their source arrays.
+
+        Parameters
+        ----------
+        group
+            The group of the written element (holding its OME-NGFF multiscales metadata).
+        sources
+            For each scale level, the source array returned by :meth:`detach` (None if the level was copied).
+        """
+        from zarr.core.buffer import default_buffer_prototype
+        from zarr.core.sync import sync
+
+        from spatialdata._io.io_raster import _get_ome_attrs
+
+        datasets = _get_ome_attrs(group)["multiscales"][0]["datasets"]
+        for dataset, source in zip(datasets, sources, strict=True):
+            if source is None:
+                continue
+            dest = _join(group.path, str(dataset["path"]))
+            buffer = sync(self.store.get(_join(dest, "zarr.json"), prototype=default_buffer_prototype()))
+            assert buffer is not None
+            document = json.loads(buffer.to_bytes())
+            document.update(source.encoding)
+            document["chunk_key_encoding"] = {"name": "default", "configuration": {"separator": "/"}}
+            # the placeholder normally stores no chunks; remove any (e.g. if Zarr was configured to write empty chunks)
+            sync(self.store.delete_dir(_join(dest, "c")))
+            _set_json(self.store, _join(dest, "zarr.json"), document)
+            files = {
+                str(p)[len(source.root) :].lstrip("/"): info
+                for p, info in source.fs.find(source.root, detail=True, withdirs=False).items()
+                if info.get("type") != "directory" and str(p).rpartition("/")[2] not in _V2_METADATA + _V3_METADATA
+            }
+            _reference_chunks(
+                self.store,
+                dest,
+                source.fs,
+                source.root,
+                files,
+                source.zarr_format,
+                source.meta,
+                self.checksum,
+                self.report,
+            )

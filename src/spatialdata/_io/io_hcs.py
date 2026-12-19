@@ -48,6 +48,7 @@ from spatialdata._io._utils import (
 )
 from spatialdata._logging import logger
 from spatialdata._types import JSONValue
+from spatialdata._utils import get_pyramid_levels
 from spatialdata.models import TableModel, get_axes_names, get_table_keys
 from spatialdata.models.models import ATTRS_KEY
 
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
     from spatialdata._core.hcs import SpatialDataPlate, SpatialDataScreen
     from spatialdata._core.spatialdata import SpatialData
     from spatialdata._io.format import SpatialDataFormatType
-    from spatialdata._io.io_icechunk import ReferenceReport
+    from spatialdata._io.io_icechunk import RasterReferencer, ReferenceReport
     from spatialdata.models import SpatialElement
     from spatialdata.transformations import BaseTransformation
 
@@ -504,6 +505,41 @@ def _n_levels(element: DataArray | DataTree) -> int:
     return len(element.children) if isinstance(element, DataTree) else 1
 
 
+def _datatree_with_level_data(element: DataTree, levels: list[Any]) -> DataTree:
+    """A copy of a multiscale image or labels element with new data (dask arrays) for its scale levels."""
+    new = element.copy()
+    for (scale, node), data in zip(new.children.items(), levels, strict=True):
+        dataset = node.to_dataset()
+        var = next(iter(dataset.data_vars))
+        new[scale] = dataset.assign({var: dataset[var].copy(data=data)})
+    return new
+
+
+def _write_raster_with_references(
+    element: DataArray | DataTree,
+    write: Callable[[DataArray | DataTree], zarr.Group],
+    referencer: RasterReferencer | None,
+) -> None:
+    """Write an image or labels element, referencing its scale levels read from Zarr (see `RasterReferencer`).
+
+    `write` writes the element it is given and returns the group of the written element.
+    """
+    if referencer is None:
+        write(element)
+        return
+    levels = [element.data] if isinstance(element, DataArray) else get_pyramid_levels(element, attr="data")
+    placeholders, sources = referencer.detach(levels)
+    if all(source is None for source in sources):
+        write(element)
+        return
+    if isinstance(element, DataArray):
+        written = write(element.copy(data=placeholders[0]))
+    else:
+        assert_type(element, DataTree)
+        written = write(_datatree_with_level_data(element, placeholders))
+    referencer.attach(_fresh(written), sources)
+
+
 def write_field(
     sdata: SpatialData,
     group: zarr.Group,
@@ -514,6 +550,7 @@ def write_field(
     shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
     raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
     convert_table_strings_to_categoricals: bool = False,
+    referencer: RasterReferencer | None = None,
 ) -> None:
     """Write a SpatialData object as a field of an HCS plate (see the module docstring for the layout).
 
@@ -538,6 +575,8 @@ def write_field(
         See :meth:`spatialdata.SpatialData.write`.
     convert_table_strings_to_categoricals
         See :meth:`spatialdata.SpatialData.write`.
+    referencer
+        If given, the images and labels read from Zarr (and unchanged) are referenced instead of copied.
     """
     from spatialdata._core.spatialdata import SpatialData
     from spatialdata._io.format import _parse_formats
@@ -562,20 +601,35 @@ def write_field(
     }
     # primary image: at the root of the field group
     image = sdata.images[primary_image]
-    write(image, "images", primary_image, group, group, group, **common)  # type: ignore[arg-type]
-    _standardize_raster_metadata(group, image, "image", coordinate_system, space_unit)
+
+    def write_primary_image(element: DataArray | DataTree) -> zarr.Group:
+        write(element, "images", primary_image, group, group, group, **common)  # type: ignore[arg-type]
+        _standardize_raster_metadata(group, element, "image", coordinate_system, space_unit)
+        return group
+
+    _write_raster_with_references(image, write_primary_image, referencer)
 
     for element_type, name, element in sdata.gen_elements():
         if element_type == "tables" or (element_type == "images" and name == primary_image):
             continue
         type_group = group.require_group(element_type)
         element_group = type_group.require_group(name)
-        write(element, element_type, name, group, type_group, element_group, **common)  # type: ignore[arg-type]
-        if element_type == "labels":
-            labels_group = group["labels"]
-            assert isinstance(labels_group, zarr.Group)
-            element_group = labels_group[name]  # type: ignore[assignment]
-            _standardize_raster_metadata(element_group, element, "labels", coordinate_system, space_unit)  # type: ignore[arg-type]
+        if element_type not in ("images", "labels"):
+            write(element, element_type, name, group, type_group, element_group, **common)  # type: ignore[arg-type]
+            continue
+
+        def write_raster(
+            raster: DataArray | DataTree, element_type: str = element_type, name: str = name
+        ) -> zarr.Group:
+            type_group = group.require_group(element_type)
+            write(raster, element_type, name, group, type_group, type_group.require_group(name), **common)  # type: ignore[arg-type]
+            written = _get_group(_fresh(type_group), name)
+            if element_type == "labels":
+                _standardize_raster_metadata(written, raster, "labels", coordinate_system, space_unit)
+            return written
+
+        assert isinstance(element, DataArray | DataTree)
+        _write_raster_with_references(element, write_raster, referencer)
 
     # OME-NGFF requires the image-labels to have the same number of resolution levels as the image: the other labels
     # are only listed in the SpatialData metadata of the field (OME-NGFF readers ignore them)
@@ -771,6 +825,18 @@ def _parse_write_formats(
     return parsed
 
 
+def _referencer(root: zarr.Group, reference: bool) -> RasterReferencer | None:
+    """The referencer used to write to `root`: only for Icechunk stores, and if referencing is requested."""
+    from spatialdata._io.io_icechunk import RasterReferencer
+
+    return RasterReferencer.for_store(root.store) if reference else None
+
+
+def _log_references(referencer: RasterReferencer | None) -> None:
+    if referencer is not None and referencer.report.virtual_chunks:
+        logger.info(f"Images and labels read from Zarr were referenced instead of copied: {referencer.report}.")
+
+
 def _consolidate(root: zarr.Group, consolidate_metadata: bool) -> None:
     if consolidate_metadata and _supports_consolidated_metadata(root.store):
         with warnings.catch_warnings():
@@ -810,6 +876,7 @@ def _write_plate_to_group(
     shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None,
     raster_compressor: dict[Literal["lz4", "zstd"], int] | None,
     convert_table_strings_to_categoricals: bool,
+    referencer: RasterReferencer | None,
 ) -> None:
     from ome_zarr_models.v05.well import WellAttrs
 
@@ -847,6 +914,7 @@ def _write_plate_to_group(
                 shapes_geometry_encoding=shapes_geometry_encoding,
                 raster_compressor=raster_compressor,
                 convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+                referencer=referencer,
             )
     if len(plate.tables):
         _write_tables(plate.tables, root, (), convert_table_strings_to_categoricals)
@@ -864,6 +932,7 @@ def write_plate(
     shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
     raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
     convert_table_strings_to_categoricals: bool = False,
+    reference: bool = True,
 ) -> None:
     """Write a plate; see :meth:`spatialdata.hcs.SpatialDataPlate.write`."""
     from spatialdata._io.format import resolve_formats_for_store
@@ -872,6 +941,7 @@ def write_plate(
     root, is_local = _open_root(target, overwrite=overwrite)
     if not is_local:
         parsed = resolve_formats_for_store(parsed, sdata_formats)
+    referencer = _referencer(root, reference)
     _write_plate_to_group(
         plate,
         root,
@@ -882,8 +952,10 @@ def write_plate(
         shapes_geometry_encoding=shapes_geometry_encoding,
         raster_compressor=raster_compressor,
         convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+        referencer=referencer,
     )
     _consolidate(root, consolidate_metadata)
+    _log_references(referencer)
 
 
 def read_plate(
@@ -996,6 +1068,7 @@ def write_screen(
     shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
     raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
     convert_table_strings_to_categoricals: bool = False,
+    reference: bool = True,
 ) -> None:
     """Write a screen; see :meth:`spatialdata.hcs.SpatialDataScreen.write`."""
     from spatialdata._io.format import resolve_formats_for_store
@@ -1004,6 +1077,7 @@ def write_screen(
     root, is_local = _open_root(target, overwrite=overwrite)
     if not is_local:
         parsed = resolve_formats_for_store(parsed, sdata_formats)
+    referencer = _referencer(root, reference)
     root.attrs.put(_screen_attrs(screen.attrs, screen.plate_names))
     for name in screen.plate_names:
         _write_plate_to_group(
@@ -1016,10 +1090,12 @@ def write_screen(
             shapes_geometry_encoding=shapes_geometry_encoding,
             raster_compressor=raster_compressor,
             convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+            referencer=referencer,
         )
     if len(screen.tables):
         _write_tables(screen.tables, root, (), convert_table_strings_to_categoricals)
     _consolidate(root, consolidate_metadata)
+    _log_references(referencer)
 
 
 def append_plate(
@@ -1035,6 +1111,7 @@ def append_plate(
     shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
     raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
     convert_table_strings_to_categoricals: bool = False,
+    reference: bool = True,
 ) -> None:
     """Add a plate to a screen on disk (creating the screen if the target is empty), without rewriting other plates.
 
@@ -1066,6 +1143,8 @@ def append_plate(
         See :meth:`spatialdata.SpatialData.write`.
     convert_table_strings_to_categoricals
         See :meth:`spatialdata.SpatialData.write`.
+    reference
+        See :meth:`spatialdata.hcs.SpatialDataPlate.write`.
     """
     from spatialdata._core.hcs import _validate_plate_name
     from spatialdata._io.format import resolve_formats_for_store
@@ -1079,6 +1158,7 @@ def append_plate(
         root = zarr.open_group(store, mode="a", zarr_format=3, use_consolidated=False)
     if _get_local_store_root(root.store) is None:
         parsed = resolve_formats_for_store(parsed, sdata_formats)
+    referencer = _referencer(root, reference)
     plate_names = _prepare_screen_for_plate(root, name, overwrite)
     _write_plate_to_group(
         plate,
@@ -1090,8 +1170,10 @@ def append_plate(
         shapes_geometry_encoding=shapes_geometry_encoding,
         raster_compressor=raster_compressor,
         convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+        referencer=referencer,
     )
     _register_plate_in_screen(root, name, plate_names, consolidate_metadata)
+    _log_references(referencer)
 
 
 def _prepare_screen_for_plate(root: zarr.Group, name: str, overwrite: bool) -> list[str]:

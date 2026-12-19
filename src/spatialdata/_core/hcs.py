@@ -226,6 +226,7 @@ class SpatialDataPlate:
         shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
         raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
         convert_table_strings_to_categoricals: bool = False,
+        reference: bool = True,
     ) -> None:
         """Write the plate (OME-NGFF 0.5 HCS layout, Zarr v3).
 
@@ -258,6 +259,13 @@ class SpatialDataPlate:
             See :meth:`spatialdata.SpatialData.write`.
         convert_table_strings_to_categoricals
             See :meth:`spatialdata.SpatialData.write`.
+        reference
+            When writing to an Icechunk store: whether the images and labels that are unchanged since they were read
+            from Zarr (e.g. from a plate written by Fractal on S3) are referenced instead of copied: the repository then
+            stores, for each chunk, the location of the object holding it, and the data stays where it is. This
+            requires the repository to be allowed to reference that location (see
+            :func:`spatialdata.icechunk.create_repository`); other images and labels are copied. The referenced data
+            should be treated as write-once: reading a chunk whose object was modified after writing fails.
         """
         from spatialdata._io.io_hcs import write_plate
 
@@ -273,6 +281,7 @@ class SpatialDataPlate:
             shapes_geometry_encoding=shapes_geometry_encoding,
             raster_compressor=raster_compressor,
             convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+            reference=reference,
         )
 
     # -----------------------------------------------------------------------------------------------------------------
@@ -555,6 +564,7 @@ class SpatialDataScreen:
         shapes_geometry_encoding: Literal["WKB", "geoarrow"] | None = None,
         raster_compressor: dict[Literal["lz4", "zstd"], int] | None = None,
         convert_table_strings_to_categoricals: bool = False,
+        reference: bool = True,
     ) -> None:
         """Write the screen to a single location: one OME-NGFF HCS plate per child group (``<target>/<plate name>``).
 
@@ -583,6 +593,8 @@ class SpatialDataScreen:
             See :meth:`spatialdata.SpatialData.write`.
         convert_table_strings_to_categoricals
             See :meth:`spatialdata.SpatialData.write`.
+        reference
+            See :meth:`SpatialDataPlate.write`.
         """
         from spatialdata._io.io_hcs import write_screen
 
@@ -598,6 +610,7 @@ class SpatialDataScreen:
             shapes_geometry_encoding=shapes_geometry_encoding,
             raster_compressor=raster_compressor,
             convert_table_strings_to_categoricals=convert_table_strings_to_categoricals,
+            reference=reference,
         )
 
     # -----------------------------------------------------------------------------------------------------------------

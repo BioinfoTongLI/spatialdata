@@ -41,7 +41,7 @@ locations (e.g. several buckets).
 
 ```python
 import icechunk
-from spatialdata.hcs import read_screen, register_plate
+from spatialdata.hcs import append_plate, read_plate, read_screen, register_plate
 from spatialdata.icechunk import create_repository, open_repository
 
 storage = icechunk.s3_storage(bucket="catalog", prefix="screen_1", from_env=True)
@@ -65,6 +65,21 @@ screen = read_screen(open_repository(storage).readonly_session("main").store)
 - Credentials to read the referenced data are not stored in the repository: they are read from the environment by
   default, or passed to {func}`~spatialdata.icechunk.open_repository`. Non-default object store settings (e.g. an S3
   region or endpoint) are passed to {func}`~spatialdata.icechunk.create_repository` and stored in the repository.
+- Plates and screens that were read from Zarr and then modified in memory (e.g. with new tables or labels, or a
+  selection of wells) are written to a repository the same way: {meth}`~spatialdata.hcs.SpatialDataPlate.write`,
+  {meth}`~spatialdata.hcs.SpatialDataScreen.write` and {func}`~spatialdata.hcs.append_plate` reference each scale
+  level of an image or labels element that is unchanged since it was read, and copy the rest (new or modified
+  elements, and data in locations the repository may not reference). Images and labels read from an Icechunk
+  repository are copied too. Pass `reference=False` to copy everything.
+
+  ```python
+  plate = read_plate("s3://bucket-a/plate_1.zarr")
+  plate["B/03/0"].tables["nuclei_features"] = features  # new results
+  session = repo.writable_session("main")
+  append_plate(session.store, "plate_1", plate, overwrite=True)  # only the metadata and the table are written
+  session.commit("add nuclei features")
+  ```
+
 - {func}`~spatialdata.icechunk.reference_spatialdata` does the same for a SpatialData object written as Zarr v3; its
   Parquet points and shapes cannot be referenced (Icechunk only stores Zarr) and are converted to Zarr-native formats,
   which requires a local source. {func}`~spatialdata.icechunk.reference_zarr` references any Zarr hierarchy.
